@@ -331,18 +331,19 @@ constexpr float TAU_MAX_NM = 0.49f;
 // (torque applied ON the wheel, positive about +body axis) and a positive
 // ODrive torque command.
 //
-// -1 = the ODrive's positive direction points along the NEGATIVE IMU axis.
-// Derived from the old PID, which was stable: it commanded
-// wheel_vel = -Kp*angle, and with momentum exchange that is only stable if
-// +ODrive spins the wheel about -axis. +1 here ran away (wheel spun up and the
-// cube rotated with it = positive feedback).
-// x/y assume the PID was also stable on those axes; check before enabling.
+// The IMU frame is the robot body frame. The sign is the direction of each
+// wheel's positive ODrive rotation relative to that frame:
+//   +1 = along the POSITIVE body axis, -1 = along the NEGATIVE body axis.
+// Wheel mounting: x wheel -> -x, y wheel -> +y, z wheel -> -z.
+// z (-1) is verified on the bench: +1 ran away (wheel spun up and the cube
+// rotated with it = positive feedback). x/y follow from the mounting but are
+// not yet bench tested; a wrong sign shows up the same way (runaway).
 constexpr size_t TAU_X = 0, TAU_Y = 1, TAU_Z = 2;
 constexpr size_t ODRIVE_FOR_AXIS[3]   = { 1, 2, 0 };
-constexpr float  WHEEL_TORQUE_SIGN[3] = { -1.0f, -1.0f, -1.0f };
+constexpr float  WHEEL_TORQUE_SIGN[3] = { -1.0f, 1.0f, -1.0f };
 
 // Per-axis enable {x, y, z}. Disabled axes get zero torque.
-constexpr bool   LQR_AXIS_ENABLED[3]  = { false, false, true };
+constexpr bool   LQR_AXIS_ENABLED[3]  = { true, true, true };
 
 // IMU data older than this disables torque output.
 constexpr uint32_t ATTITUDE_STALE_TIMEOUT_MS = 50;
