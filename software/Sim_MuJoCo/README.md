@@ -217,7 +217,7 @@ function, no dependencies).
   this plant `N_x = [I; 0]` and `N_u = 0`, so `-K x_r + N r = -K [q_v - r; w]`:
   the error to the reference. The controller is given that error directly,
   as the error quaternion's vector part to the reference attitude (equal to
-  `q_v - r` near level, and still right at the hop reference's 60 deg tilt),
+  `q_v - r` near level, and still right at any tilt of the hop reference),
   plus the rate error to the reference's rate, so a turning reference is
   followed without lag.
 - **Weights** (Bryson's rule, `LqrLimits`, the script's): 15 deg attitude
@@ -368,7 +368,19 @@ Attitude reference per phase (`jumper_sim/flight_reference.py`): in ASCENT,
 on a jump, the robot's bottom (body -z, inside the lidar's field of view)
 is pointed at the track target and follows it as the robot
 moves (red sphere and line of
-sight in the viewer; tilt capped at 60 deg). It keeps tracking into the
+sight in the viewer; tilt not capped (user's choice, 2026-11-30, it was
+60 deg): up to 60 deg the heading is projected perpendicular to the body
+axis, as for the landing plane; that frame is singular where the axis lies
+along the heading (90 deg tilt), so beyond 60 deg the 60 deg frame is
+tilted on about the horizontal axis without twist (continuous, singular
+only with the target straight overhead). Measured on 14 Moon hops (with
+the cap -> without): reference tilt 60 -> 77 deg median (82 max), lidar
+points within 0.5 m of the target unchanged (ascent 186 -> 184, descent
+275 -> 280 median: the Mid-360S already sees it at 60 deg), angle to turn
+to the landing plane 58 -> 62 deg median, hops within 2 deg at impact
+8 -> 4 of 14 (error 1.85 -> 2.34 deg median, max 3.00 -> 3.57), peak wheel
+speed 6.8 -> 7.2 rev/s median; landing benchmark identical, contact
+benchmark's gated spawn hop 1.46 -> 1.31 deg. It keeps tracking into the
 descent until the turn to the landing reference is due: until the time left
 to impact is no more than the time that turn takes,
 
@@ -768,7 +780,7 @@ Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
   touchdown. Drawing (the viewer's own thread) is not included.
 - `python -m benchmarks.turn_rate_benchmark --label NAME [--mode
   controller|open-loop] [--axes x y z] [--gain design full] [--angles ...]
-  [--motor sim|bench] [--view]`: how fast the robot turns about one axis in
+  [--directions both|positive|negative] [--motor sim|bench] [--view]`: how fast the robot turns about one axis in
   flight, on a straight-up Moon jump; default z only (the wheels are
   identical). Another axis or step runs in the same jump while the arc
   leaves time for it, else in a jump of its own. `--motor bench` adds the
@@ -780,7 +792,8 @@ Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
     away": the error quaternion takes the shorter way, so a reference
     several turns away is the same as one under 180 deg), straight away
     (no slew). Each step is watched for 1 s, held until the body settles,
-    and turned back the other way. Per step: the angle turned in the first
+    and turned back the other way (`--directions positive`/`negative`:
+    one way only, each step from where the last one settled). Per step: the angle turned in the first
     second, the time until the attitude stays within 5 and 2 deg,
     overshoot, peak rate, wheel torque and speed, seconds per degree; and a
     fit t = a + k * angle over the steps. `--gain design` is the flight
@@ -800,6 +813,12 @@ Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
     within 2 deg only after 1.94 s). As one number per degree, the time to
     within 2 deg over the angle ranges from 0.011 s/deg (170 deg) to
     0.056 s/deg (10 deg), so it depends on the smallest angle it must cover.
+    One way only (design gain, 3-120 deg, 2026-11-30,
+    `turn_z_sweep_120_positive`): no outliers (both ways, the steps back
+    above 100 deg took up to 1.44 s, the steps out 0.94 s at most); 10 / 60
+    / 120 deg to within 2 deg in 0.50 / 0.77 / 0.94 s; the switch's formula
+    stays 0.02-0.13 s above every step from 10 deg on (a refit over
+    10-80 deg, raised to cover every step, would be 0.54 s + 0.0048 s/deg).
   - `open-loop`: no controller; 1 s after the cutoff the axis's wheel runs
     at full torque for 1 s, back at full torque until it is at its starting
     speed (the body at rest again), then the same the other way, which

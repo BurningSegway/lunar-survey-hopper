@@ -13,7 +13,7 @@ from jumper_sim.flight_reference import (
     slew_quaternion,
 )
 from jumper_sim.jump_aim import JumpAim, JumpAimConfig, lean_angle
-from jumper_sim.landing_reference import quaternion_to_matrix
+from jumper_sim.landing_reference import quaternion_to_matrix, tilted_reference_quaternion
 
 G = 9.81
 DT = 0.001
@@ -151,20 +151,46 @@ class FlightReferenceTests(unittest.TestCase):
     def test_look_at_points_camera_at_target_and_keeps_heading(self) -> None:
         camera = np.array([0.0, 0.0, 3.0])
         target = np.array([1.5, -1.0, 0.0])
-        q = look_at_quaternion(camera, target, 0.4, math.radians(60))
+        q = look_at_quaternion(camera, target, 0.4)
         r = quaternion_to_matrix(q)
         to_target = (target - camera) / np.linalg.norm(target - camera)
         np.testing.assert_allclose(-r[:, 2], to_target, atol=1e-12)
         heading = math.atan2(r[1, 0], r[0, 0])
         self.assertLess(abs(math.remainder(heading - 0.4, 2 * math.pi)), math.radians(25))
 
-    def test_look_at_tilt_is_capped(self) -> None:
-        q = look_at_quaternion(np.array([0.0, 0.0, 1.0]), np.array([10.0, 0.0, 0.0]), 0.0,
-                               math.radians(60))
-        tilt = math.degrees(math.acos(quaternion_to_matrix(q)[2, 2]))
-        self.assertAlmostEqual(tilt, 60.0, places=9)
-        # Tilted towards the target (camera axis leans to +x).
-        self.assertGreater(-quaternion_to_matrix(q)[0, 2], 0.0)
+    def test_look_at_tilt_is_not_capped(self) -> None:
+        # target nearly level with the sensor, and above it: -z points at it anyway
+        for target in ((10.0, 0.0, 0.0), (10.0, 0.0, 2.0), (-3.0, 4.0, 5.0)):
+            camera = np.array([0.0, 0.0, 1.0])
+            to_target = (np.array(target) - camera) / np.linalg.norm(np.array(target) - camera)
+            r = quaternion_to_matrix(look_at_quaternion(camera, np.array(target), 0.0))
+            np.testing.assert_allclose(-r[:, 2], to_target, atol=1e-9)
+            np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-9)
+            self.assertAlmostEqual(np.linalg.det(r), 1.0, places=9)
+
+    def test_look_at_is_continuous_through_the_heading(self) -> None:
+        # The projected heading is singular where -z lies along the heading
+        # (90 deg tilt): sweep the line of sight through that direction and
+        # past heading_tilt; the reference may only move as much as the axis.
+        camera = np.array([0.0, 0.0, 0.0])
+        for yaw in (0.0, 0.7, math.pi):
+            for side in (-0.02, 0.0, 0.02):  # rad, just beside the heading's vertical plane
+                previous = None
+                for elevation in np.linspace(-80.0, 60.0, 1401):  # deg, 0.1 deg apart
+                    # target behind the heading: -z (away from it) along +heading at 0 deg
+                    e, a = math.radians(elevation), yaw + math.pi + side
+                    target = np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+                    q = look_at_quaternion(camera, target, yaw)
+                    if previous is not None:
+                        step = math.degrees(2 * math.acos(min(1.0, abs(float(np.dot(q, previous))))))
+                        self.assertLess(step, 0.5, (yaw, side, elevation))
+                    previous = q
+
+    def test_look_at_below_heading_tilt_keeps_the_projected_heading(self) -> None:
+        camera, target = np.array([0.0, 0.0, 3.0]), np.array([1.0, 1.2, 0.0])  # 27 deg tilt
+        z = (camera - target) / np.linalg.norm(camera - target)
+        np.testing.assert_allclose(look_at_quaternion(camera, target, 0.3),
+                                   tilted_reference_quaternion(z, 0.3), atol=1e-12)
 
     def test_slew_is_rate_limited_and_converges(self) -> None:
         target = (math.cos(math.radians(45)), math.sin(math.radians(45)), 0.0, 0.0)  # 90 deg

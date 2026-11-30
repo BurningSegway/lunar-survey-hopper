@@ -12,7 +12,8 @@ a reference several full turns away is the same quaternion as one under
 the largest step the controller sees. Each step is watched for
 ``WINDOW`` (1 s), then held until the body has settled (``Settle``), and
 the next step goes back the other way, so every angle is turned in both
-directions. Per step:
+directions (``--directions positive``/``negative``: one way only, each step
+from where the last one settled). Per step:
 
 * the angle turned after the 1 s window;
 * the time until the attitude stays within 5 and 2 deg of the reference;
@@ -86,6 +87,7 @@ START_DELAY = 1.0  # s after the jump's cutoff
 PULSE = 1.0  # s of full torque, each way (open loop)
 WINDOW = 1.0  # s a step is watched before it may settle (controller)
 ANGLES = (170.0, 90.0, 45.0, 30.0, 20.0, 10.0)  # deg, controller steps
+DIRECTIONS = {"both": (1.0, -1.0), "positive": (1.0,), "negative": (-1.0,)}
 JUMP_AT = 2.0  # s of sim time after a reset (the robot has settled)
 SETTLE_AFTER = 1.0  # s after the landing before the jump's run ends
 MARGIN = 0.5  # s of flight left over after a manoeuvre in the same jump
@@ -361,16 +363,21 @@ def summarise_step(run: StepRun, max_torque: float) -> dict:
     }
 
 
+def step_list(axes: list[int], angles: list[float], directions: str = "both") -> list[tuple[int, float]]:
+    """(axis, signed angle [rad]) of every step, in order: each angle out and
+    back (``both``), or only one way."""
+    return [(k, sgn * math.radians(a)) for k in axes for a in angles for sgn in DIRECTIONS[directions]]
+
+
 def run_controller_test(axes: list[int], gains: list[str], angles: list[float], motor: str = "sim",
-                        view: bool = False) -> list[dict]:
+                        view: bool = False, directions: str = "both") -> list[dict]:
     results: list[dict] = []
     for gain in gains:
         sim = make_sim(motor, gain)
         data = sim.data
         max_torque = wheel_effective_inertia(sim.tuning) * sim.tuning.max_wheel_acceleration
         pacer = Pacer(sim, view)
-        # each angle out and back, per axis
-        pending = [(k, sgn * math.radians(a)) for k in axes for a in angles for sgn in (1.0, -1.0)]
+        pending = step_list(axes, angles, directions)
         while pending:
             print(f"{gain} gain: jump for {len(pending)} steps")
             sim.reset()
@@ -644,12 +651,14 @@ def main() -> None:
                         help="controller mode: the flight gain (design) and/or one designed for full torque")
     parser.add_argument("--angles", nargs="+", type=float, default=list(ANGLES),
                         help="controller mode: step angles [deg], each turned out and back")
+    parser.add_argument("--directions", choices=tuple(DIRECTIONS), default="both",
+                        help="controller mode: turn each angle both ways (out and back) or one way only")
     parser.add_argument("--motor", choices=("sim", "bench"), default="sim")
     parser.add_argument("--view", action="store_true", help="open the MuJoCo viewer (real time)")
     args = parser.parse_args()
     axes = [AXES.index(a) for a in args.axes]
     if args.mode == "controller":
-        results = run_controller_test(axes, args.gain, args.angles, args.motor, args.view)
+        results = run_controller_test(axes, args.gain, args.angles, args.motor, args.view, args.directions)
     else:
         results = run_test(axes, args.motor, args.view)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)

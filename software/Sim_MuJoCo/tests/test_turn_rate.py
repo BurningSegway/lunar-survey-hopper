@@ -10,6 +10,7 @@ from benchmarks.turn_rate_benchmark import (
     bang_bang_time,
     fit_turn_time,
     rotated,
+    step_list,
 )
 
 
@@ -93,6 +94,14 @@ class ControllerStepTest(unittest.TestCase):
         self.assertAlmostEqual(worst, 0.0)
         rows.append({"step_deg": 170.0, "t": 9.0, "timed_out": True})  # left out
         self.assertAlmostEqual(fit_turn_time(rows, "t")[1], 0.003)
+
+    def test_step_list_directions(self):
+        both = [(k, round(math.degrees(a))) for k, a in step_list([2], [90.0, 10.0])]
+        self.assertEqual(both, [(2, 90), (2, -90), (2, 10), (2, -10)])
+        positive = [(k, round(math.degrees(a))) for k, a in step_list([2], [90.0, 10.0], "positive")]
+        self.assertEqual(positive, [(2, 90), (2, 10)])
+        negative = [(k, round(math.degrees(a))) for k, a in step_list([0, 2], [10.0], "negative")]
+        self.assertEqual(negative, [(0, -10), (2, -10)])
 
 
 if __name__ == "__main__":

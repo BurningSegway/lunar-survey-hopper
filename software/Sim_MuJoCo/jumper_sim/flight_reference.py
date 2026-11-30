@@ -6,8 +6,9 @@
   in the middle of the side-mounted lidar's field of view) is pointed at a
   target point and keeps tracking it as the robot moves. The target is set
   as a ground position (x, y); the tracked point is ``aim_height`` above the
-  ground there, so it is never in the air or buried. The required tilt is
-  capped at ``max_track_tilt``; heading stays at the yaw reference.
+  ground there, so it is never in the air or buried. The tilt is not
+  capped (user's choice, 2026-11-30; it was 60 deg); heading stays at the
+  yaw reference (see :func:`look_at_quaternion` beyond ``heading_tilt``).
 * DESCENT: tracking goes on until the turn to the landing reference is
   due: until the time left to impact is no more than the time the turn
   takes, ``turn_time`` = ``turn_time_base`` + ``turn_time_per_degree`` x the
@@ -36,14 +37,16 @@ import math
 import numpy as np
 
 from .flight_phase import FlightPhase
-from .landing_reference import quaternion_to_matrix, tilted_reference_quaternion
+from .landing_reference import matrix_to_quaternion, quaternion_to_matrix, tilted_reference_quaternion
 
 Quaternion = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True)
 class FlightReferenceConfig:
-    max_track_tilt: float = math.radians(60.0)  # cap on tilt while tracking
+    # Tilt up to which the tracking reference keeps the heading by projection;
+    # beyond it the frame tilts on without twist (look_at_quaternion).
+    heading_tilt: float = math.radians(60.0)
     slew_rate: float = math.radians(180.0)  # rad/s, max reference rotation rate
     # Default target when none is set: this far ahead of the take-off point
     # along the heading.
@@ -69,10 +72,18 @@ def look_at_quaternion(
     sensor_position: np.ndarray,
     target: np.ndarray,
     yaw_reference: float,
-    max_tilt: float,
+    heading_tilt: float = math.radians(60.0),
 ) -> Quaternion:
     """Attitude whose -z axis points from ``sensor_position`` at ``target``,
-    tilt from vertical capped at ``max_tilt``, heading kept."""
+    at any tilt, heading kept.
+
+    Up to ``heading_tilt`` the heading is projected perpendicular to the
+    axis (:func:`tilted_reference_quaternion`, as for the landing plane).
+    That frame is singular where the axis lies along the heading (90 deg
+    tilt), so beyond ``heading_tilt`` the frame at ``heading_tilt`` in the
+    same direction is tilted on about the horizontal axis, without twist:
+    continuous at ``heading_tilt``, singular only with the target straight
+    overhead."""
     z_axis = np.asarray(sensor_position, float) - np.asarray(target, float)
     norm = float(np.linalg.norm(z_axis))
     if norm < 1e-6:
@@ -80,16 +91,20 @@ def look_at_quaternion(
     else:
         z_axis = z_axis / norm
     tilt = math.acos(max(-1.0, min(1.0, float(z_axis[2]))))
-    if tilt > max_tilt:
-        horizontal = z_axis[:2]
-        h_norm = float(np.linalg.norm(horizontal))
-        direction = horizontal / h_norm if h_norm > 1e-9 else np.array([1.0, 0.0])
-        z_axis = np.array([
-            direction[0] * math.sin(max_tilt),
-            direction[1] * math.sin(max_tilt),
-            math.cos(max_tilt),
-        ])
-    return tilted_reference_quaternion(z_axis, yaw_reference)
+    if tilt <= heading_tilt:
+        return tilted_reference_quaternion(z_axis, yaw_reference)
+    horizontal = z_axis[:2]
+    h_norm = float(np.linalg.norm(horizontal))
+    direction = horizontal / h_norm if h_norm > 1e-9 else np.array([1.0, 0.0])
+    z_limit = np.array([direction[0] * math.sin(heading_tilt),
+                        direction[1] * math.sin(heading_tilt),
+                        math.cos(heading_tilt)])
+    frame = quaternion_to_matrix(tilted_reference_quaternion(z_limit, yaw_reference))
+    axis = np.array([-direction[1], direction[0], 0.0])  # z x direction: tilts z towards it
+    angle = tilt - heading_tilt
+    k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    rotation = np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+    return matrix_to_quaternion(rotation @ frame)
 
 
 def attitude_angle(q1: Quaternion, q2: Quaternion) -> float:
@@ -203,7 +218,7 @@ class FlightReference:
                 self.landing_turn_start = (angle, time_to_impact)
         if self.tracking_target(phase):
             desired = look_at_quaternion(sensor_position, self.active_target, yaw,
-                                         self.config.max_track_tilt)
+                                         self.config.heading_tilt)
         else:  # DESCENT once the landing turn is due, LANDING
             desired = landing
         self.commanded = slew_quaternion(self.commanded, desired, self.config.slew_rate * dt)
