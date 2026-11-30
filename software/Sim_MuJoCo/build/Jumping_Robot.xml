@@ -71,6 +71,13 @@
            points out and slightly down from this face. -->
       <site name="lidar" pos="0.185 0 -0.1175" euler="0 -67.5 0" size="0.03" rgba="0.1 0.1 0.1 1"/>
 
+      <!-- BELLY CAMERA (jumper_sim/camera.py) on the bottom face, 10 cm off
+           centre on the side opposite the lidar (-x), looking straight down
+           (a MuJoCo camera looks along its -z; image up = body +y). Telephoto:
+           the 0.37 m target fills 20 % of the frame height at 15 m
+           (fovy = camera.design_fovy(), a test keeps them equal). -->
+      <camera name="belly_camera" pos="-0.1 0 -0.152" fovy="7.077"/>
+
       <!-- REACTION WHEELS (Housed inside the box on their respective axes) -->
       <!-- Mass (a placeholder) and inertias (the report's J_w,i) are set by
            build/fit_robot_model.py from jumper_sim/cube_model.py; the

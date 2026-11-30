@@ -107,6 +107,11 @@ Options:
   noisier with fewer points (landing benchmark: touchdown misalignment median
   0.47 deg, p90 1.21, against 0.29 and 0.84 at 10 %), so use it for watching
   and the default for measurements.
+- The belly camera's live window opens with the viewer (`--no-camera-window`
+  turns it off). `--camera-video` records each jump to `camera/jump.mp4`
+  (`--camera-fps FPS`, default 30), `--camera-interval S` saves a still
+  every S s of each jump to `camera/frames/` and tiles them into
+  `camera/collage.png`; `--camera-dir DIR` moves them. See "Belly camera".
 
 ## Controls
 
@@ -727,6 +732,48 @@ bunny = within 0.3 m of the target, above the ground; landing disc = within
 - Tuning: `LandingReferenceConfig` (disc radius, max points, fit period,
   touchdown clearance, max tilt, max fit noise, near-touchdown rules);
   `TrajectoryConfig` (launch and cutoff specific force, latch delay).
+
+## Belly camera
+
+A camera under the cube (`belly_camera` in `build/Jumping_Robot.xml`): on
+the bottom face, 10 cm off centre on the side opposite the lidar (-x),
+looking straight down (body -z; image up = body +y). Its lens is a
+telephoto sized so the target (the 0.37 m bunny, its largest dimension)
+fills 20 % of the frame height at 15 m: a vertical field of view of
+7.08 deg (12.5 deg across), 1280x720. Straight down from 15 m the bunny's
+footprint (0.31 m) fills ~17 %; from 1 m up the view is ~25 cm across, from
+10 m ~2.2 m. Placeholder values in `jumper_sim/camera.py` until the real
+camera is chosen.
+
+- **Live window** (default; `--no-camera-window` turns it off): the camera's
+  view at 20 frames per simulated second, with the sim time in the title
+  and `[REC]` while a jump is recorded. Closing it keeps any recording
+  going.
+- **Video** (`--camera-video`, `--camera-fps FPS`): each jump, from the jump
+  command until the robot has settled (GROUND), at FPS frames per
+  *simulated* second, so it plays back at real speed:
+  `camera/jump.mp4` (H.264, needs `ffmpeg` on the PATH).
+- **Stills** (`--camera-interval S`): every S simulated seconds of each jump,
+  `camera/frames/t<seconds since the jump command>s.png`, tiled with their
+  times into `camera/collage.png`.
+
+Each jump's video, stills and collage replace the last jump's (written
+beside them and moved over when the jump ends; a reset ends it early).
+`camera/` is git-ignored. On the ground the view is a few cm of terrain
+(the lens is 15 cm above it); MuJoCo's default near clip plane, relative to
+the 141 m model, was 1.4 m and blanked it, so the camera clips at 5 cm and
+300 m.
+
+The rendering runs in its own process (`jumper_sim/camera_window.py`), not
+in the viewer's: the viewer draws from its own thread with GLFW, and the sim
+loop is paced to the wall clock. The simulation only decides which states
+are due, in simulated time (`CameraFeed` in `jumper_sim/camera.py`), and
+sends them down a pipe (~30 numbers per frame); the camera process renders
+every video and still frame and only the newest live one. A frame takes
+~12 ms to render at 1280x720 (10 ms at 640x360). Measured (headless,
+CPU lidar caster): 10 s of a Moon hop simulate in 5.1 s of wall time with
+the camera recording video and stills and showing live frames, against
+~4 s without, still ~2x faster than real time.
 
 ## Terrain
 

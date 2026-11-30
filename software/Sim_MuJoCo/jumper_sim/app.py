@@ -16,6 +16,7 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
+from . import camera
 from .gpu_ray_caster import gpu_available
 from .lidar import LIVOX_MID360
 from .pointcloud import PointCloudRecorder
@@ -100,6 +101,29 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--no-scan-window", action="store_true",
         help="do not open the live point cloud window (the file is still written)",
     )
+    parser.add_argument(
+        "--no-camera-window", action="store_true",
+        help="do not open the belly camera's live window",
+    )
+    parser.add_argument(
+        "--camera-video", action="store_true",
+        help=f"record each jump (jump command until settled) from the belly camera "
+        f"to CAMERA_DIR/{camera.VIDEO_NAME}, replacing the last one",
+    )
+    parser.add_argument(
+        "--camera-fps", type=float, default=camera.VIDEO_FPS, metavar="FPS",
+        help=f"video frames per simulated second (default: {camera.VIDEO_FPS:g})",
+    )
+    parser.add_argument(
+        "--camera-interval", type=float, default=None, metavar="S",
+        help=f"during each jump, a belly camera still every S simulated seconds, "
+        f"saved to CAMERA_DIR/{camera.FRAMES_NAME}/ and tiled into "
+        f"CAMERA_DIR/{camera.COLLAGE_NAME}, replacing the last jump's",
+    )
+    parser.add_argument(
+        "--camera-dir", type=Path, default=camera.OUTPUT_DIR, metavar="CAMERA_DIR",
+        help=f"where the camera's video and stills go (default: {camera.OUTPUT_DIR})",
+    )
     return parser
 
 
@@ -113,7 +137,12 @@ def lidar_fraction(args: argparse.Namespace) -> float:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_argument_parser().parse_args(argv)
+    parser = build_argument_parser()
+    args = parser.parse_args(argv)
+    if args.camera_fps <= 0.0:
+        parser.error("--camera-fps must be positive")
+    if args.camera_interval is not None and args.camera_interval <= 0.0:
+        parser.error("--camera-interval must be positive")
     model_path = args.model.expanduser().resolve()
     if not model_path.is_file():
         raise FileNotFoundError(f"MuJoCo model not found: {model_path}")
@@ -199,11 +228,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{simulation.target_scan.path}; emptied now, saved at every touchdown"
         )
 
+    belly_camera = open_camera(args, model_path, simulation)
     try:
-        run_viewer(model, data, simulation, key_queue, on_key, last_state, state_spec)
+        run_viewer(model, data, simulation, key_queue, on_key, last_state, state_spec,
+                   None if belly_camera is None else belly_camera[1])
     finally:
         if scan_window is not None and scan_window.poll() is None:
             scan_window.terminate()
+        if belly_camera is not None:
+            close_camera(*belly_camera)
     return 0
 
 
@@ -246,6 +279,53 @@ def open_scan_window(path: Path, target: Sequence[float] | None) -> subprocess.P
     return window
 
 
+def open_camera(args: argparse.Namespace, model_path: Path, simulation: JumperSimulation):
+    """Start the belly camera's process (live window and/or recordings);
+    returns (process, feed, close the feed) or None."""
+    live = not args.no_camera_window
+    video_fps = args.camera_fps if args.camera_video else None
+    if not (live or video_fps is not None or args.camera_interval is not None):
+        return None
+    command = [sys.executable, "-m", "jumper_sim.camera_window", str(model_path),
+               "--out", str(args.camera_dir.expanduser().resolve()),
+               "--video-fps", f"{args.camera_fps:g}"]
+    target = mujoco.mj_name2id(simulation.model, mujoco.mjtObj.mjOBJ_GEOM, "target_object")
+    if target >= 0:
+        pose = [*simulation.model.geom_pos[target], *simulation.model.geom_quat[target]]
+        command += ["--target", *(f"{float(v):.9f}" for v in pose)]
+    if not live:
+        command.append("--no-display")
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                   cwd=Path(__file__).resolve().parents[1])
+    except OSError as error:
+        print(f"[CAMERA] Could not start the belly camera: {error}")
+        return None
+    sink, close_sink = camera.threaded_sink(process.stdin)
+    feed = camera.CameraFeed(sink, live=live, video_fps=video_fps,
+                             still_interval=args.camera_interval)
+    outputs = [name for name, on in (
+        ("live window", live),
+        (f"video at {args.camera_fps:g} fps -> {camera.VIDEO_NAME}", video_fps is not None),
+        (f"a still every {args.camera_interval} s -> {camera.COLLAGE_NAME}",
+         args.camera_interval is not None),
+    ) if on]
+    print(f"[CAMERA] Belly camera ({camera.WIDTH}x{camera.HEIGHT}, "
+          f"{camera.design_fovy():.1f} deg): {', '.join(outputs)}"
+          + (f"; each jump replaces the last in {args.camera_dir}" if feed.records_jumps else ""))
+    return process, feed, close_sink
+
+
+def close_camera(process: subprocess.Popen, feed: camera.CameraFeed, close_sink) -> None:
+    """Finish a jump being recorded and let the camera process save it."""
+    feed.close()
+    close_sink()  # end of input: the process finishes its files and exits
+    try:
+        process.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+
+
 class RobotFollower:
     """Keeps the viewer camera centred on the robot.
 
@@ -284,7 +364,8 @@ class RobotFollower:
         self._lookat = cam.lookat.copy()
 
 
-def run_viewer(model, data, simulation, key_queue, on_key, last_state, state_spec) -> None:
+def run_viewer(model, data, simulation, key_queue, on_key, last_state, state_spec,
+               camera_feed: camera.CameraFeed | None = None) -> None:
     with closing(UdpTelemetry()) as telemetry:
         with mujoco.viewer.launch_passive(
             model, data, key_callback=on_key
@@ -323,6 +404,8 @@ def run_viewer(model, data, simulation, key_queue, on_key, last_state, state_spe
                         wall_anchor, sim_anchor = sync_started, target
                     while data.time < target:
                         simulation.step()
+                        if camera_feed is not None:
+                            camera_feed.after_step(simulation)
                         for event in simulation.flight_events:
                             print(event)
                         simulation.flight_events.clear()

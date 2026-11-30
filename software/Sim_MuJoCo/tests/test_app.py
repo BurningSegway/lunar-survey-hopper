@@ -11,7 +11,7 @@ import glfw
 import mujoco
 import numpy as np
 
-from jumper_sim import app
+from jumper_sim import app, camera
 from jumper_sim.pointcloud import read_ply
 from jumper_sim.simulation import JumperSimulation, ReactionWheelTuning
 from jumper_sim.telemetry import TelemetryPayload
@@ -159,14 +159,22 @@ class ViewerApplicationTests(unittest.TestCase):
 
         windows = []
 
+        class KeptBytes(io.BytesIO):
+            def close(self) -> None:  # keep what was sent readable
+                self.closed_by_sender = True
+
         class FakeWindow:
             def __init__(self, command, **kwargs) -> None:
                 self.command = command
                 self.terminated = False
+                self.stdin = KeptBytes()
                 windows.append(self)
 
             def poll(self):
                 return None
+
+            def wait(self, timeout=None):
+                return 0
 
             def terminate(self) -> None:
                 self.terminated = True
@@ -189,7 +197,23 @@ class ViewerApplicationTests(unittest.TestCase):
         # The live point cloud window is started on the scan file and closed
         # again when the viewer exits.
         # (Warp's first init also runs `uname -p` through Popen.)
+        cameras = [w for w in windows if "jumper_sim.camera_window" in w.command]
         windows = [w for w in windows if "jumper_sim.cloud_viewer" in w.command]
+        # The belly camera's live window gets the target's pose and robot
+        # states (live frames only: no recording asked for).
+        self.assertEqual(len(cameras), 1)
+        command = cameras[0].command
+        self.assertNotIn("--no-display", command)
+        target_pose = [float(v) for v in command[command.index("--target") + 1:][:7]]
+        self.assertEqual(len(target_pose), 7)
+        sent = io.BytesIO(cameras[0].stdin.getvalue())
+        records = []
+        while (record := camera.read_record(sent)) is not None:
+            records.append(record)
+        self.assertTrue(records)
+        self.assertEqual({r.kind for r in records}, {"frame"})
+        self.assertEqual({r.flags for r in records}, {camera.LIVE})
+        self.assertTrue(cameras[0].stdin.closed_by_sender)
         self.assertEqual(len(windows), 1)
         self.assertEqual(windows[0].command[1:4], ["-m", "jumper_sim.cloud_viewer", str(scan_file)])
         self.assertTrue(windows[0].terminated)
@@ -235,8 +259,31 @@ class ViewerApplicationTests(unittest.TestCase):
             "[SCAN] Lidar point cloud",
             "[TARGET] Random target",
             "[SCAN] Point cloud window opened",
+            "[CAMERA] Belly camera (1280x720",
         ):
             self.assertIn(expected, messages[0])
+
+
+class CameraOptionTests(unittest.TestCase):
+    def test_camera_options(self) -> None:
+        parser = app.build_argument_parser()
+        args = parser.parse_args([])
+        self.assertFalse(args.no_camera_window)  # the live window is on by default
+        self.assertFalse(args.camera_video)
+        self.assertIsNone(args.camera_interval)
+        self.assertEqual(args.camera_fps, camera.VIDEO_FPS)
+        self.assertEqual(args.camera_dir, camera.OUTPUT_DIR)
+        args = parser.parse_args(["--camera-video", "--camera-fps", "24", "--camera-interval", "0.5",
+                                  "--no-camera-window", "--camera-dir", "/tmp/cam"])
+        self.assertEqual((args.camera_video, args.camera_fps, args.camera_interval),
+                         (True, 24.0, 0.5))
+        self.assertTrue(args.no_camera_window)
+
+    def test_no_camera_process_without_window_or_recording(self) -> None:
+        args = app.build_argument_parser().parse_args(["--no-camera-window"])
+        with patch.object(app.subprocess, "Popen") as popen:
+            self.assertIsNone(app.open_camera(args, app.MODEL_PATH, None))
+        popen.assert_not_called()
 
 
 class LidarOptionTests(unittest.TestCase):

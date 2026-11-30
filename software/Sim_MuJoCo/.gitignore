@@ -12,3 +12,5 @@ build/Testing/
 DepthCapture_*.png
 # Model comparison CSVs (python -m model_comparison regenerates them)
 model_comparison/results/*.csv
+# Belly camera output (python -m jumper_sim --camera-video / --camera-interval)
+camera/
