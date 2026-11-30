@@ -2,7 +2,8 @@
 controller does (for render_hop_figure.py).
 
 usage (from Sim_MuJoCo): python report_figures/simulation/scripts/record_hop.py OUT.pkl DX DY
-DX, DY: the target relative to the spawn point [m]. The report's hop: 15 4.
+DX, DY: the target relative to the spawn point [m]. The report's hop: 13 3.5
+(15 4 tips over after its bounce).
 """
 import pickle
 import sys

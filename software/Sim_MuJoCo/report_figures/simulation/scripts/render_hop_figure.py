@@ -43,7 +43,7 @@ TEXT = {
     "near": "Touchdown near: LANDING",
     "impact": "Impact: control off",
     "bounce": "Bounce: control on, new arc",
-    "settle": "Settling: control briefly on (rocking)",
+    "settle": "Settling: small hops, control on in the air",
     "ground": "Still for 0.5 s: GROUND",
 }
 raw = events(log)
@@ -321,10 +321,17 @@ for (a, b), x0, wf in zip(segments, starts, widths):
         lo, hi = max(t_a, a), min(t_b, b)
         if hi - lo > 0.45 * (b - a) * (0.18 / wf if wf < 0.18 else 1):
             tax.text(0.5 * (lo + hi), 1.55, ph, ha="center", va="center", fontsize=FS - 3.5, clip_on=True)
+    # badges closer than one badge width are moved right, with a leader to their line
+    min_gap = 0.3 / ((wf * total - gap) * fig.get_figwidth()) * (b - a)  # ~0.3 in
+    last_x = -np.inf
     for n, (i, k) in numbered:
         if a <= times[i] <= b:
             tax.axvline(times[i], color="k", lw=0.9, ymin=0, ymax=2.05 / 2.6)
-            badge(tax, times[i], 2.45, n, size=FS - 3, clip_on=False)
+            x = max(times[i], last_x + min_gap)
+            if x != times[i]:
+                tax.plot([times[i], x], [2.05, 2.3], color="k", lw=0.9, clip_on=False)
+            badge(tax, x, 2.45, n, size=FS - 3, clip_on=False)
+            last_x = x
     tax.set_xlim(a, b)
     tax.set_ylim(0, 2.6)
     tax.set_yticks([])
