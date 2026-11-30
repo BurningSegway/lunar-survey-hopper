@@ -27,7 +27,7 @@ G = rec["gravity"] if rec["gravity"] > 0 else 1.62  # (older recordings stored 0
 FS = 13.5  # base font size [pt]
 
 MODES = {
-    "off": ("Control off (on the ground)", (0.30, 0.30, 0.30)),
+    "off": ("Control off", (0.30, 0.30, 0.30)),
     "hold": ("Holds the pre-jump attitude", (0.78, 0.78, 0.78)),
     "target": ("Body $-z$ tracks the target", (1.00, 0.45, 0.00)),
     "level": ("Level (no plane yet)", (0.00, 0.62, 0.45)),
@@ -47,6 +47,10 @@ TEXT = {
     "ground": "Still for 0.5 s: GROUND",
 }
 raw = events(log)
+control_i = {i for i, k, _ in raw if k == "control"}
+if control_i:  # control starts 60 ms after the cutoff, with the arc latch
+    TEXT.update(cutoff="Cutoff: off the ground", ascent="0.5 m up: ASCENT",
+                control="Cutoff + 60 ms: control on, arc latched")
 cutoff_i = next(i for i, k, _ in raw if k == "cutoff")
 raw_impacts = [i for i, k, _ in raw if k == "impact"]
 raw_bounces = [i for i, k, _ in raw if k == "bounce"]
@@ -54,8 +58,8 @@ EV = []
 for i, k, _ in raw:
     if k == "fit":
         continue  # the first fit is on the apex sample
-    if k == "latch" and i > cutoff_i + 200:
-        continue  # a bounce's arc latches on its control-on sample
+    if k == "latch" and (i > cutoff_i + 200 or i in control_i):
+        continue  # a bounce's arc latches on its control-on sample; so does the jump's
     if len(raw_impacts) > 1 and i > raw_impacts[1] and k in ("bounce", "impact"):
         # after the bounce has landed: the robot settles; one entry for it
         if not EV or EV[-1][1] != "settle":
@@ -77,7 +81,7 @@ target_s = float(np.linalg.norm(u))
 u = u / target_s
 S = (pos[:, :2] - start_xy) @ u  # along-track coordinate
 Zp = pos[:, 2]
-X0, X1, Z0, Z1 = -1.6, target_s + 1.2, -0.8, 17.2
+X0, X1, Z0, Z1 = -1.6, max(target_s, float(S.max())) + 1.9, -0.8, float(Zp.max()) + 1.0
 
 H = 4000
 W = int(round(H * (X1 - X0) / (Z1 - Z0)))
@@ -169,7 +173,7 @@ def arc_points(latch_i, end_i):
 
 # arcs: the jump's (latched at 4) and each long bounce's, to their impacts;
 # the predicted spot and plane: the last fit before those impacts
-arcs = [arc_points(next(i for i, k in EV if k == "latch"), first_impact)]
+arcs = [arc_points(next(i for i, k in EV if k in ("latch", "control")), first_impact)]
 flights_ends = [first_impact]
 for b in raw_bounces:
     end = next(i for i in raw_impacts if i > b)
@@ -227,20 +231,20 @@ fig = plt.figure(figsize=(11.0, 7.2))
 FW, FH = fig.get_size_inches()
 main_b, main_h = 0.35, 0.635
 main_w = main_h * FH / FW * (X1 - X0) / (Z1 - Z0)
-ax = fig.add_axes([0.055, main_b, main_w, main_h])
+ax = fig.add_axes([0.07, main_b, main_w, main_h])
 scene_axis(ax, 0.95, 1.0)
 ax.set_xlim(X0, X1)
 ax.set_ylim(Z0, Z1)
 ax.set_xlabel("distance towards the target [m]")
 ax.set_ylabel("height [m]")
 ax.spines[["top", "right"]].set_visible(False)
-ax.annotate("Target", xy=(target_s, target[2] + 0.4), xytext=(target_s, target[2] + 2.0),
-            ha="center", color=MODES["target"][1], fontsize=FS - 0.5,
+ax.annotate("Target", xy=(target_s - 0.15, target[2] + 0.35), xytext=(target_s - 2.6, target[2] + 1.0),
+            ha="right", va="center", color=MODES["target"][1], fontsize=FS - 0.5,
             arrowprops=dict(arrowstyle="-|>", color=MODES["target"][1], lw=1.0, mutation_scale=10))
 
 # take-off cluster: a stack on the left; apex and swap: single labels;
 # touchdown and the bounce's landing: stacks above them
-take_off = [(n, i) for n, (i, k) in numbered if k in ("jump", "cutoff", "ascent", "latch")]
+take_off = [(n, i) for n, (i, k) in numbered if k in ("jump", "cutoff", "ascent", "control", "latch")]
 for slot, (n, i) in enumerate(sorted(take_off, key=lambda g: Zp[g[1]])):
     leader(ax, i, -0.95, 1.4 + slot * 1.25, n)
 for n, (i, k) in numbered:
@@ -253,11 +257,11 @@ near_group = [(n, i) for n, i in landing_ev if i <= bounces[0]]
 end_group = [(n, i) for n, i in landing_ev if i > bounces[0]]
 for group, xl, z_from in ((near_group, S[first_impact] + 0.9, 3.2),
                           (end_group, S[last_impact] + 1.4, 2.4)):
-    for slot, (n, i) in enumerate(sorted(group, key=lambda g: Zp[g[1]])):
+    for slot, (n, i) in enumerate(sorted(group, key=lambda g: (round(Zp[g[1]], 1), g[0]))):
         leader(ax, i, xl, z_from + slot * 1.25, n)
 
 # Transitions list, right of the main panel.
-lx = 0.055 + main_w + 0.035
+lx = 0.07 + main_w + 0.035
 lg = fig.add_axes([lx, main_b, 0.995 - lx, main_h])
 lg.axis("off")
 lg.set_xlim(0, 1)
@@ -338,7 +342,7 @@ for (a, b), x0, wf in zip(segments, starts, widths):
     for side in ("top", "right", "left"):
         tax.spines[side].set_visible(False)
     tax.tick_params(axis="x", labelsize=FS - 3.5)
-    tax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(3))
+    tax.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(2 if wf < 0.12 else 3))
 axes[0].set_yticks([0.5, 1.55])
 axes[0].set_yticklabels(["Control", "Phase"], fontsize=FS - 2.5)
 axes[0].tick_params(axis="y", length=0)

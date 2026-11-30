@@ -9,9 +9,15 @@ import sys
 import numpy as np
 
 
+def control(e):
+    """Attitude control on (recordings from before the jump's 60 ms control
+    delay only logged the contact estimate, which then gated control)."""
+    return e.get("control", e["airborne"])
+
+
 def mode(e):
     """What attitude control does: off / hold / target / level / plane."""
-    if not e["airborne"]:
+    if not control(e):
         return "off"
     if e["phase"] == "TAKEOFF":
         return "hold"
@@ -28,7 +34,9 @@ def events(log):
     for i, e in enumerate(log[1:], 1):
         p = prev
         if e["cut_off"] and not p["cut_off"] and impacts == 0:
-            out.append((i, "cutoff", "Cutoff: control on"))
+            out.append((i, "cutoff", "Cutoff: off the ground" if "control" in e else "Cutoff: control on"))
+        if "control" in e and control(e) and not control(p) and impacts == 0:
+            out.append((i, "control", "Cutoff + 60 ms: control on"))
         if e["ballistic"] and not p["ballistic"]:
             out.append((i, "latch", "Arc latched" if impacts == 0 else "Bounce arc latched"))
         if e["phase"] == "ASCENT" and p["phase"] != "ASCENT":
