@@ -60,6 +60,49 @@ def events(log):
     return out
 
 
+TEXT = {
+    "jump": "Jump command",
+    "cutoff": "Cutoff: control on",
+    "ascent": "0.5 m up: track the target",
+    "latch": "Cutoff + 60 ms: arc latched",
+    "apex": "Apex: spot and plane fits start",
+    "swap": "Turn to the landing plane due",
+    "near": "Touchdown near: LANDING",
+    "impact": "Impact: control off",
+    "bounce": "Bounce: control on, new arc",
+    "settle": "Settling: small hops (control in the air)",
+    "ground": "Still for 0.5 s: GROUND",
+}
+
+
+def figure_events(log):
+    """The transitions the figures number, as (index, key), and their texts:
+    the first landing fit (on the apex sample) and the bounces' arc latches
+    (on their control-on samples) are left out, the jump's latch is merged
+    into its control start, and everything after the bounce's landing is one
+    "settle" entry."""
+    text = dict(TEXT)
+    raw = events(log)
+    control_i = {i for i, k, _ in raw if k == "control"}
+    if control_i:  # control starts 60 ms after the cutoff, with the arc latch
+        text.update(cutoff="Cutoff: off the ground", ascent="0.5 m up: ASCENT",
+                    control="Cutoff + 60 ms: control on, arc latched")
+    cutoff_i = next(i for i, k, _ in raw if k == "cutoff")
+    impacts = [i for i, k, _ in raw if k == "impact"]
+    out = []
+    for i, k, _ in raw:
+        if k == "fit":
+            continue
+        if k == "latch" and (i > cutoff_i + 200 or i in control_i):
+            continue
+        if len(impacts) > 1 and i > impacts[1] and k in ("bounce", "impact", "latch"):
+            if not out or out[-1][1] != "settle":
+                out.append((i, "settle"))
+            continue
+        out.append((i, k))
+    return out, text
+
+
 if __name__ == "__main__":
     rec = pickle.load(open(sys.argv[1], "rb"))
     log = rec["log"]

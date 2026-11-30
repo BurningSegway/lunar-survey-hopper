@@ -2,7 +2,7 @@
 controller does (for render_hop_figure.py).
 
 usage (from Sim_MuJoCo): python report_figures/simulation/scripts/record_hop.py OUT.pkl DX DY
-DX, DY: the target relative to the spawn point [m]. The report's hops: 13 3.5
+DX, DY: the target relative to the spawn point [m]. The report's hops: 16 5
 (hop_transitions) and 6 2 (hop_camera, which flies over its target).
 """
 import pickle

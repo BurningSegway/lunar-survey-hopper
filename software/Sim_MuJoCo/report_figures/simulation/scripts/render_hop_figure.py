@@ -3,8 +3,9 @@ cubes coloured by what attitude control does, the numbered transitions, and
 a broken-axis timeline.
 
 usage (from Sim_MuJoCo):
-    MUJOCO_GL=egl python report_figures/simulation/scripts/render_hop_figure.py HOP.pkl OUT.png
-HOP.pkl from record_hop.py; also writes OUT.pdf.
+    MUJOCO_GL=egl python report_figures/simulation/scripts/render_hop_figure.py HOP.pkl OUT.png [--arcs]
+HOP.pkl from record_hop.py; also writes OUT.pdf. --arcs also draws the latched
+arcs (the true path is then labelled "True path", else "Trajectory").
 """
 import math
 import pickle
@@ -18,10 +19,11 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
-from hop_events import events, mode  # noqa: E402
+from hop_events import events, figure_events, mode  # noqa: E402
 
 rec = pickle.load(open(sys.argv[1], "rb"))
 OUT = Path(sys.argv[2])
+ARCS = "--arcs" in sys.argv[3:]
 log = rec["log"]
 G = rec["gravity"] if rec["gravity"] > 0 else 1.62  # (older recordings stored 0)
 FS = 13.5  # base font size [pt]
@@ -33,39 +35,10 @@ MODES = {
     "level": ("Level (no plane yet)", (0.00, 0.62, 0.45)),
     "plane": ("Aligns with the landing plane", (0.00, 0.45, 0.70)),
 }
-TEXT = {
-    "jump": "Jump command",
-    "cutoff": "Cutoff: control on",
-    "ascent": "0.5 m up: track the target",
-    "latch": "Cutoff + 60 ms: arc latched",
-    "apex": "Apex: spot and plane fits start",
-    "swap": "Turn to the landing plane due",
-    "near": "Touchdown near: LANDING",
-    "impact": "Impact: control off",
-    "bounce": "Bounce: control on, new arc",
-    "settle": "Settling: small hops, control on in the air",
-    "ground": "Still for 0.5 s: GROUND",
-}
+EV, TEXT = figure_events(log)
 raw = events(log)
-control_i = {i for i, k, _ in raw if k == "control"}
-if control_i:  # control starts 60 ms after the cutoff, with the arc latch
-    TEXT.update(cutoff="Cutoff: off the ground", ascent="0.5 m up: ASCENT",
-                control="Cutoff + 60 ms: control on, arc latched")
-cutoff_i = next(i for i, k, _ in raw if k == "cutoff")
 raw_impacts = [i for i, k, _ in raw if k == "impact"]
 raw_bounces = [i for i, k, _ in raw if k == "bounce"]
-EV = []
-for i, k, _ in raw:
-    if k == "fit":
-        continue  # the first fit is on the apex sample
-    if k == "latch" and (i > cutoff_i + 200 or i in control_i):
-        continue  # a bounce's arc latches on its control-on sample; so does the jump's
-    if len(raw_impacts) > 1 and i > raw_impacts[1] and k in ("bounce", "impact"):
-        # after the bounce has landed: the robot settles; one entry for it
-        if not EV or EV[-1][1] != "settle":
-            EV.append((i, "settle"))
-        continue
-    EV.append((i, k))
 numbered = list(enumerate(EV, 1))
 impacts = [i for i, k in EV if k == "impact"]
 bounces = [i for i, k in EV if k == "bounce"]
@@ -93,7 +66,10 @@ model.vis.quality.shadowsize = 0
 data = mujoco.MjData(model)
 box = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "body_box")
 target_geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "target_object")
-model.geom_pos[target_geom] = (target[0], target[1], target[2] - 0.15)
+if "target_pose" in rec:  # where the simulation stood it
+    model.geom_pos[target_geom], model.geom_quat[target_geom] = rec["target_pose"]
+else:
+    model.geom_pos[target_geom] = (target[0], target[1], target[2] - 0.15)
 
 # Copies: every ~0.75 m along the path in flight (0.45 m in the bounce),
 # plus one per transition unless one is already close by.
@@ -201,7 +177,7 @@ def scene_axis(axis, arrow, arrow_lw):
     axis.fill_between(ss, ground, Z0 - 5, color=(0.87, 0.85, 0.80), lw=0, zorder=0)
     axis.plot(ss, ground, color=(0.55, 0.52, 0.45), lw=1.0, zorder=0)
     axis.plot(S[: last_impact + 1], Zp[: last_impact + 1], color="0.45", lw=0.9, zorder=1)
-    for a_s, a_z in arcs:
+    for a_s, a_z in arcs if ARCS else ():
         axis.plot(a_s, a_z, color="k", lw=1.1, ls=(0, (3, 3)), zorder=3)
     axis.imshow(rgba, extent=(X0, X1, Z0, Z1), interpolation="lanczos", zorder=2)
     for i in keep:
@@ -238,8 +214,12 @@ ax.set_ylim(Z0, Z1)
 ax.set_xlabel("distance towards the target [m]")
 ax.set_ylabel("height [m]")
 ax.spines[["top", "right"]].set_visible(False)
-ax.annotate("Target", xy=(target_s - 0.15, target[2] + 0.35), xytext=(target_s - 2.6, target[2] + 1.0),
-            ha="right", va="center", color=MODES["target"][1], fontsize=FS - 0.5,
+if target_s - 4.0 < S[first_impact] < target_s + 0.5:  # landing near it: label above it
+    label_at, label_ha = (target_s + 0.05, target[2] + 2.6), "left"
+else:  # label left of it
+    label_at, label_ha = (target_s - 2.6, target[2] + 1.0), "right"
+ax.annotate("Target", xy=(target_s - 0.1, target[2] + 0.35), xytext=label_at,
+            ha=label_ha, va="center", color=MODES["target"][1], fontsize=FS - 0.5,
             arrowprops=dict(arrowstyle="-|>", color=MODES["target"][1], lw=1.0, mutation_scale=10))
 
 # take-off cluster: a stack on the left; apex and swap: single labels;
@@ -257,7 +237,8 @@ near_group = [(n, i) for n, i in landing_ev if i <= bounces[0]]
 end_group = [(n, i) for n, i in landing_ev if i > bounces[0]]
 for group, xl, z_from in ((near_group, S[first_impact] + 0.9, 3.2),
                           (end_group, S[last_impact] + 1.4, 2.4)):
-    for slot, (n, i) in enumerate(sorted(group, key=lambda g: (round(Zp[g[1]], 1), g[0]))):
+    # by height (the touchdown's approach), the end group (all on the ground) by number
+    for slot, (n, i) in enumerate(sorted(group, key=lambda g: g[0] if group is end_group else Zp[g[1]])):
         leader(ax, i, xl, z_from + slot * 1.25, n)
 
 # Transitions list, right of the main panel.
@@ -280,9 +261,13 @@ for n, (i, k) in numbered:
 used = [m for m in MODES if m in {mode(e) for e in log}]
 handles = [plt.Rectangle((0, 0), 1, 1, fc=MODES[m][1], ec="k", lw=0.6) for m in used]
 labels = [MODES[m][0] for m in used]
-handles += [plt.Line2D([], [], color="0.45", lw=1.2), plt.Line2D([], [], color="k", lw=1.2, ls=(0, (3, 3))),
-            plt.Line2D([], [], color=MODES["plane"][1], lw=3, marker="x", ms=8, mew=2)]
-labels += ["True path", "Latched arc", "Predicted spot and plane"]
+handles.append(plt.Line2D([], [], color="0.45", lw=1.2))
+labels.append("True path" if ARCS else "Trajectory")
+if ARCS:
+    handles.append(plt.Line2D([], [], color="k", lw=1.2, ls=(0, (3, 3))))
+    labels.append("Latched arc")
+handles.append(plt.Line2D([], [], color=MODES["plane"][1], lw=3, marker="x", ms=8, mew=2))
+labels.append("Predicted spot and plane")
 handles.insert(len(used), plt.Line2D([], [], color="k", lw=0, marker=r"$\downarrow$", ms=14))
 labels.insert(len(used), "Body $-z$")
 fig.legend(handles, labels, loc="center", bbox_to_anchor=(0.5, 0.235), ncol=4, frameon=False,
@@ -311,6 +296,9 @@ end2 = (times[raw_impacts[-1]] if settle else landing2) + 0.1
 segments = [(-0.004, 0.125), (0.125, near_t - 0.1), (near_t - 0.1, times[bounces[0]] + 0.1),
             (times[bounces[0]] + 0.1, landing2 - 0.1), (landing2 - 0.1, end2), (end2, times[-1] + 0.1)]
 widths = np.array([0.19, 0.19, 0.18, 0.1, 0.2, 0.14])
+if not settle:  # the robot stays down after the bounce: one segment from its landing on
+    segments[4:] = [(landing2 - 0.1, times[-1] + 0.1)]
+    widths = np.append(widths[:4], 0.34)
 widths /= widths.sum()
 x_left, total, gap = 0.085, 0.905, 0.012
 starts = x_left + np.concatenate([[0], np.cumsum(widths[:-1])]) * total
