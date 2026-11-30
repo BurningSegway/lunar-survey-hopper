@@ -433,9 +433,11 @@ identical; the contact benchmark's gated spawn hop lands at 1.46 deg (was
 
 On the ground, with a track target (set or random, not `--no-target`), the robot leans
 its body axis towards the target so the next jump heads that way (the jump
-spring pushes along the body axis). The lean is 3 deg near the target (so a
-hop always moves towards it, and close by goes over it) growing to 8 deg at
-30 m and beyond; within 0.5 m it stands upright.
+spring pushes along the body axis). The lean is 6 deg near the target (so a
+hop always moves towards it, and close by goes over it) growing to 16 deg at
+30 m and beyond (doubled from 3 and 8 deg); within 0.5 m it stands upright.
+On flat ground the legs' 10 cm limit stops it at ~11.6 deg, so from ~15 m on
+the lean is short of the wanted one.
 
 It is closed loop on the IMU attitude: the error between the wanted and the
 measured tilt of the body axis is integrated (0.5 s time constant) into a leg
@@ -455,9 +457,15 @@ slopes. Rules that keep it out of other phases:
 
 The console prints e.g. `[AIM] Target 40.0 m away: leaning 7.0 deg towards
 it.`, with `(wanted ...; legs at their limit)` when the legs ran out of
-travel. Tuning: `JumpAimConfig` in `jumper_sim/jump_aim.py`. The max lean is
-kept at 8 deg because launches at 10-14 deg tumbled: the jumping foot slams
-into the ground on release (see the open items).
+travel. Tuning: `JumpAimConfig` in `jumper_sim/jump_aim.py`. Measured
+(2026-11-30, Moon hops from the spawn, 4 directions per distance; 3/8 deg ->
+6/16 deg): lean reached 3.3 -> 6.7 deg at 2 m, 6.3 -> 10.9 at 20 m, 8.0 ->
+11.6 at >= 30 m (legs at their limit); hop length 3.7-8.9 -> 7.0-14.0 m;
+landing miss 2.6 -> 5.1 m at 2 m (now overshoots), 2.7 -> 4.0 at 5 m, 5.6
+-> 3.4 at 10 m, 13.8 -> 7.5 at 20 m, 21.4 -> 16.1 at 30 m. Take-off spin
+<= 0.48 -> <= 0.73 rad/s, wheel peaks and apex errors unchanged: the
+tumbling at 10-14 deg an older note warned of (the foot slamming into the
+ground on release) did not show.
 
 ### Target object
 

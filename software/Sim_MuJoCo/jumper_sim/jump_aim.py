@@ -28,10 +28,11 @@ import numpy as np
 
 @dataclass(frozen=True)
 class JumpAimConfig:
-    min_lean: float = math.radians(3.0)  # at the target
-    # Launches tumbled at 10-14 deg (the foot slams into the ground on
-    # release); keep this low until that is fixed.
-    max_lean: float = math.radians(8.0)
+    # Doubled from 3 and 8 deg (user's request, 2026-11-30). An older note
+    # said launches tumbled at 10-14 deg (the foot slamming into the ground
+    # on release); re-measured with today's model, see CLAUDE.md.
+    min_lean: float = math.radians(6.0)  # at the target
+    max_lean: float = math.radians(16.0)
     full_distance: float = 30.0  # m, max_lean from this distance on
     no_direction_distance: float = 0.5  # m, closer than this: stand upright
     max_ground_tilt: float = math.radians(20.0)  # no lean on steeper ground

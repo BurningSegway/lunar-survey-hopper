@@ -324,7 +324,11 @@ class JumpAimTests(unittest.TestCase):
     def test_lean_grows_with_distance_and_is_capped(self) -> None:
         config = JumpAimConfig()
         self.assertEqual(lean_angle(0.1, config), 0.0)  # no direction
-        self.assertAlmostEqual(lean_angle(1.0, config), config.min_lean, delta=math.radians(0.2))
+        # 6 deg near, 16 deg from 30 m on (doubled from 3 and 8, user's request).
+        self.assertAlmostEqual(math.degrees(config.min_lean), 6.0)
+        self.assertAlmostEqual(math.degrees(config.max_lean), 16.0)
+        self.assertAlmostEqual(lean_angle(1.0, config), config.min_lean
+                               + (config.max_lean - config.min_lean) / config.full_distance)
         self.assertAlmostEqual(lean_angle(15.0, config), (config.min_lean + config.max_lean) / 2)
         self.assertEqual(lean_angle(100.0, config), config.max_lean)
 
