@@ -304,11 +304,15 @@ accelerometer's specific force |f| (every force on the robot except gravity,
 i.e. the ground's push, in units of the local g):
 
 - **Lift-off (jump)**: the push is seen (|f| >= 1.25 g), then the first
-  sample with |f| < 0.5 g is the cutoff (the ground no longer pushes). Control
-  starts on that sample, with no delay: the trajectory tracker's cutoff,
-  ~40 ms after the jump command (it latches its arc 60 ms later). From the jump
-  command until then the wheel torques are zero (no momentum bleed through
-  the push).
+  sample with |f| < 0.5 g is the cutoff (the ground no longer pushes),
+  ~40 ms after the jump command: the robot is airborne from there (phases,
+  lidar, scan; the legs straighten). Attitude control starts 60 ms later
+  (`FREE_FALL_DELAY`, like a bounce), on the sample the trajectory tracker
+  latches its arc, so it never acts while the foot may still touch lightly
+  (< 0.5 g: on Earth hops the foot's last touch came 1-2 ms after the
+  cutoff). The yaw reference, the integrator and the flight reference all
+  start then. From the jump command until then the wheel torques are zero
+  (no momentum bleed through the push).
 - **Landing**: an impact (|f| > 1.25 g) in DESCENT or LANDING stops attitude
   control, resets the integrator and the wheel-rest ramp bleeds the wheels'
   momentum into the ground (this replaces the stationary-for-1-s rest

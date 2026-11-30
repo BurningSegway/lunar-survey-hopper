@@ -620,10 +620,11 @@ class SimulationTests(unittest.TestCase):
         self.assertIsNotNone(touchdown)
         self.assertGreater(touchdown - lift_off, 1.0)  # the whole hop (~1.26 s)
 
-    def test_attitude_control_runs_from_the_imu_cutoff_to_the_impact(self) -> None:
+    def test_attitude_control_runs_from_60_ms_after_the_cutoff_to_the_impact(self) -> None:
         # Gated on the IMU's estimate, not the simulator's contact: wheel
-        # torques zero through the push (no bleed), control from the cutoff
-        # sample (60 ms before the contact debounce ends), off at the impact.
+        # torques zero through the push (no bleed) and for FREE_FALL_DELAY
+        # after the cutoff, so control never acts while the foot may still
+        # touch; it starts with the arc's latch and stops at the impact.
         for gravity in (MOON_GRAVITY, EARTH_GRAVITY):
             with self.subTest(gravity=gravity):
                 self.model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
@@ -635,25 +636,29 @@ class SimulationTests(unittest.TestCase):
                     simulation.step()
                 self.assertIs(simulation.wheel_control_mode, WheelControlMode.RESTING)
                 simulation.handle_key("space")
-                push_torques = []
+                torques, touching_after_cutoff = [], []
                 while self.data.time < 1.5:
+                    touching = simulation.robot_touches_terrain()
                     simulation.step()
-                    if simulation.estimated_airborne:
+                    if simulation.control_active:
                         break
-                    push_torques.extend(float(self.data.ctrl[a]) for a in simulation.ids.wheel_actuators)
-                self.assertTrue(push_torques)
-                self.assertEqual(max(map(abs, push_torques)), 0.0)
-                # Control starts on the cutoff sample, still in TAKEOFF.
+                    torques.extend(float(self.data.ctrl[a]) for a in simulation.ids.wheel_actuators)
+                    if simulation.estimated_airborne:
+                        touching_after_cutoff.append(touching)
+                self.assertEqual(max(map(abs, torques)), 0.0)
+                # Control starts FREE_FALL_DELAY after the cutoff, with the arc.
+                self.assertTrue(touching_after_cutoff)  # airborne (IMU) meanwhile
                 self.assertIs(simulation.wheel_control_mode, WheelControlMode.STABILIZING)
-                self.assertTrue(simulation.trajectory.cut_off)
-                self.assertAlmostEqual(simulation.trajectory.cutoff_time + self.model.opt.timestep,
-                                       float(self.data.time), places=6)
-                self.assertIs(simulation.phase, FlightPhase.TAKEOFF)
-                self.assertTrue(simulation.in_contact)  # the debounce has not ended yet
+                self.assertTrue(simulation.trajectory.ballistic)
+                self.assertAlmostEqual(simulation.trajectory.arc_time, float(self.data.time) - self.model.opt.timestep, places=6)
+                self.assertAlmostEqual(simulation.trajectory.cutoff_time + FREE_FALL_DELAY,
+                                       simulation.trajectory.arc_time, places=6)
+                self.assertFalse(simulation.robot_touches_terrain())
                 touched = False
                 while simulation.estimated_airborne and self.data.time < 12.0:
                     touched = touched or simulation.robot_touches_terrain()
                     simulation.step()
+                    self.assertEqual(simulation.control_active, simulation.estimated_airborne)
                     self.assertIs(simulation.wheel_control_mode,
                                   WheelControlMode.STABILIZING if simulation.estimated_airborne
                                   else WheelControlMode.RESTING)

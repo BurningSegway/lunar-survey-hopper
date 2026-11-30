@@ -26,7 +26,7 @@ from .controller import (
 from .cube_model import JUMP_SPRING, JUMP_SPRING_COUNT
 from .flight_phase import FlightPhase, FlightPhaseDetector, gravity_magnitude
 from .flight_reference import FlightReference, FlightReferenceConfig
-from .ground_contact import GroundContactEstimator
+from .ground_contact import FREE_FALL_DELAY, GroundContactEstimator
 from .jump_aim import JumpAim
 from .ray_casting import LIDAR_SITE, TERRAIN_GEOM, HeightfieldRayCaster, MeshRayCaster
 from .landing_reference import (
@@ -319,9 +319,13 @@ class JumperSimulation:
         self.flight_phase = FlightPhaseDetector()
         self._previous_velocity: np.ndarray | None = None
         # Ground contact from the IMU alone (the robot has no contact
-        # sensor): gates attitude control and starts the flight reference.
+        # sensor). Attitude control (with the flight reference) runs while
+        # ``control_active``: from a bounce's lift-off, or FREE_FALL_DELAY
+        # after a jump's cutoff (``_control_start``), to the impact.
         self.ground_contact = GroundContactEstimator()
         self.estimated_airborne = self.ground_contact.airborne
+        self.control_active = self.estimated_airborne
+        self._control_start: float | None = None  # a jump's pending control start
         # The hop's ballistic arc from the IMU (latched 60 ms after propulsion cutoff):
         # the landing spot is predicted along it.
         self.trajectory = TrajectoryTracker()
@@ -444,6 +448,8 @@ class JumperSimulation:
         self._previous_velocity = None
         self.ground_contact.reset()
         self.estimated_airborne = self.ground_contact.airborne
+        self.control_active = self.estimated_airborne
+        self._control_start = None
         self.trajectory.reset()
         self._jump_command = False
         self._jump_attitude = None
@@ -620,7 +626,7 @@ class JumperSimulation:
         (target tracking on the way up, level then landing plane on the way
         down). Otherwise: landing plane tilt + yaw reference.
         """
-        if self.flight_reference is not None and self.estimated_airborne:
+        if self.flight_reference is not None and self.control_active:
             return self.flight_reference.commanded
         if self.landing_reference is not None:
             return self.landing_reference.reference_quaternion(self.yaw_reference)
@@ -662,7 +668,7 @@ class JumperSimulation:
             if (self.flight_reference is not None and accepted == 0
                     and self.landing_reference.plane.accepted > 0):
                 self.flight_events.append("[FLIGHT] Landing spot seen: aligning with its plane.")
-        if self.flight_reference is not None and self.estimated_airborne:
+        if self.flight_reference is not None and self.control_active:
             qa = self.model.jnt_qposadr[self.ids.root_joint]
             turning = self.flight_reference.landing_turn
             self.flight_reference.update(
@@ -868,6 +874,9 @@ class JumperSimulation:
                     specific_force, gravity_magnitude(self.model.opt.gravity), dt, before),
                 track=before is FlightPhase.TAKEOFF,
             )
+        if (self._control_start is not None and self.estimated_airborne
+                and time >= self._control_start - 1e-9):
+            self._start_control(track=True)  # a jump: FREE_FALL_DELAY after its cutoff
         if not self.estimated_airborne:
             # On the ground (IMU): the arc ends and the tracker runs again
             # for a bounce, restarted on every such sample before it is
@@ -892,8 +901,10 @@ class JumperSimulation:
         return phase
 
     def _set_airborne(self, airborne: bool, track: bool = False) -> None:
-        """The IMU's contact estimate: attitude control from its lift-off
-        (a jump's cutoff, or a bounce) to its impact, the wheel bleed after."""
+        """The IMU's contact estimate: off the ground from its lift-off (a
+        jump's cutoff, or a bounce) to its impact; attitude control from a
+        bounce's lift-off or FREE_FALL_DELAY after a jump's, the wheel bleed
+        after the impact."""
         was_airborne = self.estimated_airborne
         self.estimated_airborne = airborne
         if airborne and not was_airborne:
@@ -902,8 +913,27 @@ class JumperSimulation:
             self._touch_down()
 
     def _lift_off(self, track: bool) -> None:
-        """Attitude control starts. ``track``: a jump, not a bounce (its
-        target is tracked and its scan starts)."""
+        """Off the ground. ``track``: a jump (its cutoff), not a bounce: its
+        scan starts now, and attitude control FREE_FALL_DELAY later, so it
+        never acts while the foot may still touch lightly (< 0.5 g; user's
+        request, 2026-11-30), on the sample the arc is latched. A bounce has
+        already been in free fall for FREE_FALL_DELAY: control starts now."""
+        if not track:
+            self._start_control(track=False)
+            return
+        self._control_start = float(self.data.time) + FREE_FALL_DELAY
+        if self.flight_reference is not None and self.target_scan is not None:
+            self.target_scan.start_jump()
+            self._scan_open = True
+            self._awaiting_touchdown = True
+            self._scan_points_before = self.target_scan.point_count
+
+    def _start_control(self, track: bool) -> None:
+        """Attitude control starts: fresh integrator, the current heading as
+        yaw reference, and the flight reference (user's choice, 2026-11-30:
+        all at the control start)."""
+        self._control_start = None
+        self.control_active = True
         if self.contact_gating:
             self._enter_flight_mode()
         if self.flight_reference is None:
@@ -916,15 +946,12 @@ class JumperSimulation:
             self.yaw_reference,
             track,
         )
-        if track and self.target_scan is not None:
-            self.target_scan.start_jump()
-            self._scan_open = True
-            self._awaiting_touchdown = True
-            self._scan_points_before = self.target_scan.point_count
 
     def _touch_down(self) -> None:
         """The IMU's impact (or the robot seen standing): attitude control
         stops, the wheels bleed; a scanned jump's touchdown is stored."""
+        self.control_active = False
+        self._control_start = None
         if self.contact_gating:
             self._enter_contact_mode()
         if self._awaiting_touchdown:
@@ -1051,7 +1078,7 @@ class JumperSimulation:
             ):
                 wheel_speed = float(self.data.qvel[self.model.jnt_dofadr[joint_id]])
                 attitude_command = -body_torque
-                if self.contact_gating and not self.estimated_airborne:
+                if self.contact_gating and not self.control_active:
                     attitude_command = 0.0  # gated: only the rest torque acts
                 elif self.compensate_wheel_friction:
                     attitude_command += wheel_friction_compensation(
