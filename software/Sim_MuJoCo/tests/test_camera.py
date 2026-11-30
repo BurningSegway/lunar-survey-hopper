@@ -131,6 +131,33 @@ class CameraNearGroundTests(unittest.TestCase):
         self.assertGreater(np.mean(segmentation[..., 0] == terrain), 0.99)
 
 
+class LiveWindowTests(unittest.TestCase):
+    def test_window_is_visible_after_the_offscreen_renderer(self) -> None:
+        # mujoco.Renderer's offscreen context sets the global GLFW hint
+        # VISIBLE off; the live window inherited it and never showed up.
+        import os
+
+        import glfw
+
+        from jumper_sim.camera_window import LiveWindow
+
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) or not glfw.init():
+            self.skipTest("no display")
+        model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+        try:
+            renderer = camera.CameraRenderer(model)
+        except Exception as error:  # noqa: BLE001 - no GL here
+            self.skipTest(f"no OpenGL: {error}")
+        window = None
+        try:
+            window = LiveWindow("Belly camera (test)")
+            self.assertEqual(glfw.get_window_attrib(window.window, glfw.VISIBLE), 1)
+        finally:
+            if window is not None:
+                window.close()
+            renderer.close()
+
+
 class CameraFeedTests(unittest.TestCase):
     def test_feed_sends_live_video_and_still_frames_in_simulated_time(self) -> None:
         if not HAS_TERRAIN:

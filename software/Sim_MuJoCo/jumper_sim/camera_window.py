@@ -19,6 +19,7 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 import queue
+import signal
 import sys
 import threading
 
@@ -51,10 +52,16 @@ class LiveWindow:
 
     def __init__(self, title: str) -> None:
         self.title = title
+        # Window hints are global GLFW state: mujoco.Renderer's offscreen
+        # context sets VISIBLE off, which this window inherited (it drew,
+        # but never showed up). Reset them first.
+        glfw.default_window_hints()
+        glfw.window_hint(glfw.VISIBLE, glfw.TRUE)
         self.window = glfw.create_window(round(WIDTH * WINDOW_SCALE), round(HEIGHT * WINDOW_SCALE),
                                          title, None, None)
         if not self.window:
             raise RuntimeError("cannot open the camera window")
+        glfw.show_window(self.window)
 
     @property
     def open(self) -> bool:
@@ -87,6 +94,12 @@ class LiveWindow:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_argument_parser().parse_args(argv)
+    # Ctrl+C in the terminal reaches this process too. Its life is the
+    # viewer's: it ends when the record pipe closes, after saving a jump
+    # being recorded. Interrupted instead, the main thread quit while the
+    # reader thread blocked on stdin, and Python aborted at shutdown
+    # ("could not acquire lock for <stdin>").
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     model = mujoco.MjModel.from_xml_path(str(args.model))
     if args.target is not None:
         geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "target_object")

@@ -10,6 +10,7 @@ import queue
 import subprocess
 import sys
 import time
+import warnings
 
 import glfw
 import mujoco
@@ -137,6 +138,10 @@ def lidar_fraction(args: argparse.Namespace) -> float:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # On Wayland the MuJoCo viewer asks GLFW for its window position (to
+    # remember it), which Wayland does not provide: a harmless warning.
+    warnings.filterwarnings("ignore", message=".*does not provide the window position",
+                            category=glfw.GLFWError)
     parser = build_argument_parser()
     args = parser.parse_args(argv)
     if args.camera_fps <= 0.0:
