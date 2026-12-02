@@ -640,8 +640,8 @@ counts too:
 
 1. while airborne, each lidar batch goes into a ground map of the jump
    (0.5 m grid; emptied when a jump starts). Only the cells within 2 m of
-   the arc's ground track (`map_corridor`; a band each side of the track
-   and a half-disc behind its start) are sorted into the grid as the
+   the arc's ground track (`map_corridor`, 2 m all around: a capsule) are
+   sorted into the grid as the
    points arrive; the others' points wait unsorted and are sorted in when a
    bounce's arc passes near them (at its first fit, only from the 8 m tiles
    near it). The map is only read within ~1.5 m of the track, so the
@@ -654,7 +654,18 @@ counts too:
    ~0.75 m of the track): the hop to (16, 5) is bit-identical (155 fits,
    final state) and so is the landing benchmark, with 42 % fewer sorted
    cells (1915 -> 1117); the sorting time barely changes (229 -> 216 ms
-   over the hop: it is per point, whichever cell the point goes to);
+   over the hop: it is per point, whichever cell the point goes to). The
+   track starts below the arc's latch and ends `map_track_beyond` = 5 m past
+   where the arc is back at its take-off standing height (the same point
+   the time to impact uses before a spot is known; each bounce from its
+   own take-off; no end without a take-off height, as in the thrown
+   benchmark hops). Before, it went on without end, so the map held all
+   the ground the lidar saw ahead (~40 m). Measured on five Moon hops
+   (targets (16, 5), (6, 2), (10, 5), (-6, 12), (15, 0)): bit-identical
+   (fits and final state), 65-78 % fewer sorted cells (e.g. 1117 -> 393),
+   and every predicted spot stayed 4.9-5.0 m short of the track's end (a
+   spot past it, on ground well below the take-off, would not be found:
+   the arc would meet no mapped ground there);
 2. every 50 ms during descent (or, without the hop reference, whenever
    airborne), the hop's ballistic arc is followed to where the base first
    comes within 0.3 m of the mapped ground: the predicted landing spot. The

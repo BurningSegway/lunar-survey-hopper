@@ -7,8 +7,9 @@ differs):
    coarse horizontal grid. Everything since the jump started is kept, so
    ground the lidar saw earlier in the hop counts too (its blind cone and
    the band's edges leave parts unseen at any one moment). Only the cells
-   near the arc's ground track are binned (``map_corridor``); the other
-   points wait until an arc (a bounce's) passes near them.
+   near the arc's ground track are binned (``map_corridor``; the track ends
+   ``map_track_beyond`` past where the arc is back at its take-off height);
+   the other points wait until an arc (a bounce's) passes near them.
 2. :meth:`GroundMap.predict_landing` follows the robot's ballistic trajectory
    (the arc latched at lift-off, :mod:`jumper_sim.trajectory`) to where it
    first meets the mapped ground, ``touchdown_clearance`` below the base. The
@@ -53,6 +54,9 @@ class LandingReferenceConfig:
     # so this is margin, not accuracy (user's choice: 2 m, 2026-12-02; it
     # was 4 m).
     map_corridor: float | None = 2.0  # m
+    # The ground track ends this far past where the arc is back at its
+    # take-off standing height (user's choice, 2026-12-02); None: it goes on.
+    map_track_beyond: float | None = 5.0  # m
     # Base height above the ground when the legs touch down: the trajectory
     # lands where the base comes this close to the mapped ground.
     touchdown_clearance: float = 0.3  # m
@@ -154,14 +158,16 @@ class GroundMap:
         """Points not binned yet (their cells are off the track so far)."""
         return sum(len(p) for chunks in self._pending.values() for p in chunks)
 
-    def set_track(self, origin, velocity) -> None:
-        """The arc's ground track: the ray from ``origin`` along the horizontal
-        part of ``velocity`` (just ``origin`` for a vertical arc). The waiting
-        points near it are binned at the next read."""
+    def set_track(self, origin, velocity, length: float | None = None) -> None:
+        """The arc's ground track: from ``origin`` along the horizontal part
+        of ``velocity`` for ``length`` (None: without end; just ``origin``
+        for a vertical arc). The waiting points near it are binned at the
+        next read."""
         origin = np.asarray(origin, float)[:2].copy()
         horizontal = np.asarray(velocity, float)[:2]
         speed = float(np.hypot(*horizontal))
-        self._track = (origin, horizontal / speed if speed > 1e-9 else None)
+        self._track = (origin, horizontal / speed if speed > 1e-9 else None,
+                       math.inf if length is None else max(0.0, float(length)))
         self._track_binned = False
 
     def _bin_pending(self) -> None:
@@ -185,10 +191,10 @@ class GroundMap:
 
     def _distance2(self, xy: np.ndarray) -> np.ndarray:
         """Squared horizontal distance of ``xy`` (n x 2) to the track."""
-        origin, direction = self._track
+        origin, direction, length = self._track
         offset = xy - origin
         if direction is not None:
-            along = np.maximum(offset @ direction, 0.0)
+            along = np.clip(offset @ direction, 0.0, length)
             offset = offset - along[:, None] * direction
         return np.einsum("ij,ij->i", offset, offset)
 

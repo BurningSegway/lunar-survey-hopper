@@ -17,6 +17,7 @@ from jumper_sim.simulation import (
     JUMP_WINDUP_FORCE,
     MOON_GRAVITY,
     JumperSimulation,
+    LidarLandingReference,
     WheelControlMode,
 )
 from jumper_sim.controller import (
@@ -1111,6 +1112,21 @@ class TelemetryTests(unittest.TestCase):
             receiver.close()
 
         self.assertEqual(json.loads(datagram), payload)
+
+
+class LandingTrackTests(unittest.TestCase):
+    def test_ground_track_ends_past_where_the_arc_is_back_at_take_off_height(self) -> None:
+        reference = LidarLandingReference(0.02)
+        g, beyond = MOON_GRAVITY, reference.config.map_track_beyond
+        position, velocity = (1.0, 2.0, 3.0), (2.0, 1.5, 4.0)  # 2.5 m/s across, 4 m/s up
+        # Back at z = 0.5: 3 + 4 t - g t^2 / 2 = 0.5.
+        t = (4.0 + math.sqrt(16.0 + 2.0 * g * 2.5)) / g
+        self.assertAlmostEqual(reference.track_length(position, velocity, g, 0.5),
+                               2.5 * t + beyond, places=9)
+        self.assertIsNone(reference.track_length(position, velocity, g, None))
+        self.assertIsNone(reference.track_length(position, velocity, 0.0, 0.5))
+        reference.set_arc(0.0, position, velocity, g, 0.5)
+        self.assertAlmostEqual(reference.map._track[2], 2.5 * t + beyond, places=9)
 
 
 if __name__ == "__main__":

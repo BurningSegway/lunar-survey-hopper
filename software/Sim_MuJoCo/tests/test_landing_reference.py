@@ -189,6 +189,20 @@ class GroundMapCorridorTests(unittest.TestCase):
         self.assertEqual(corridor.height(2.2, 3.1), 0.0)
         self.assertEqual(corridor.pending_count, 1)  # only the one 7 m away waits
 
+    def test_track_with_an_end_bins_a_capsule(self) -> None:
+        corridor = GroundMap(0.5, corridor=2.0)
+        corridor.set_track((0.0, 0.0, 5.0), (3.0, 0.0, 1.0), length=10.0)  # (0, 0) to (10, 0)
+        inside = [[-1.2, 0.3, 0.0], [5.2, 1.2, 0.0], [10.8, -0.7, 0.0]]  # behind, along, past the end
+        outside = [[13.3, 0.2, 0.0], [5.2, 3.3, 0.0], [20.0, 0.0, 0.0]]
+        corridor.add(np.array(inside + outside))
+        corridor.height(0.0, 0.0)  # a read bins the corridor
+        self.assertEqual(corridor.pending_count, len(outside))
+        for x, y, _ in inside:
+            self.assertEqual(corridor.height(x, y), 0.0)
+        corridor.set_track((0.0, 0.0, 5.0), (3.0, 0.0, 1.0))  # no end: (13.3, 0.2), (20, 0) too
+        corridor.height(0.0, 0.0)
+        self.assertEqual(corridor.pending_count, 1)
+
 
 class LandingPlaneTests(unittest.TestCase):
     def estimate(self, normal, sigma_deg, timestamp=0.1):

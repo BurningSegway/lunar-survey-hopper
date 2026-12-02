@@ -203,13 +203,30 @@ class LidarLandingReference:
         self.walk = None
         self.touchdown_time = None
 
-    def set_arc(self, arc_time: float, position, velocity) -> None:
+    def set_arc(self, arc_time: float, position, velocity, gravity: float = 0.0,
+                ground_z: float | None = None) -> None:
         """The tracker's current arc (from its latch): the map bins the
-        points along its ground track. A new arc (a bounce's) is passed on."""
+        points along its ground track, which ends ``map_track_beyond`` past
+        where the arc is back at ``ground_z`` (the take-off standing height;
+        None: no end). A new arc (a bounce's) is passed on."""
         if arc_time != self._arc_time:
             self._arc_time = arc_time
             self.touchdown_time = None  # the old arc's
-            self.map.set_track(position, velocity)
+            self.map.set_track(position, velocity,
+                               self.track_length(position, velocity, gravity, ground_z))
+
+    def track_length(self, position, velocity, gravity: float,
+                     ground_z: float | None) -> float | None:
+        """Horizontal distance from ``position`` to where the arc is back at
+        ``ground_z``, plus ``map_track_beyond``; None if that is unknown."""
+        beyond = self.config.map_track_beyond
+        if beyond is None or ground_z is None or gravity <= 0.0:
+            return None
+        z0, vz = float(position[2]), float(velocity[2])
+        disc = vz * vz + 2.0 * gravity * (z0 - ground_z)
+        if disc < 0.0:
+            return None
+        return float(np.hypot(velocity[0], velocity[1])) * (vz + math.sqrt(disc)) / gravity + beyond
 
     def add_points(self, points: np.ndarray) -> None:
         self.map.add(points)
@@ -668,7 +685,8 @@ class JumperSimulation:
         if self.landing_reference is not None and self.trajectory.ballistic:
             tracker = self.trajectory
             self.landing_reference.set_arc(tracker.arc_time, tracker.arc_position,
-                                           tracker.arc_velocity)
+                                           tracker.arc_velocity, tracker.gravity,
+                                           self.last_ground_z)
         if self.estimated_airborne:
             self._lidar_step()
         if self.landing_reference is not None:
