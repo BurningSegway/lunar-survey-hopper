@@ -49,9 +49,10 @@ class LandingReferenceConfig:
     map_cell: float = 0.5  # m, ground map grid for the landing prediction
     # Only cells within this of the arc's ground track are binned during the
     # jump (the rest wait, for a bounce's arc); None bins every point. The
-    # map is read within ~1.5 m of the track, so this is margin (user's
-    # choice: 4 m), not accuracy.
-    map_corridor: float | None = 4.0  # m
+    # spot walk and the fit read cells centred within ~0.75 m of the track,
+    # so this is margin, not accuracy (user's choice: 2 m, 2026-12-02; it
+    # was 4 m).
+    map_corridor: float | None = 2.0  # m
     # Base height above the ground when the legs touch down: the trajectory
     # lands where the base comes this close to the mapped ground.
     touchdown_clearance: float = 0.3  # m
@@ -264,6 +265,18 @@ class GroundMap:
                   for di in (-1, 0, 1) for dj in (-1, 0, 1)]
         around = [h for h in around if math.isfinite(h)]
         return float(np.mean(around)) if around else math.nan
+
+    def cell_heights(self) -> np.ndarray:
+        """Centre (x, y) and median height of every binned cell (n x 3); the
+        points still waiting for an arc are left out. For the viewer."""
+        keys = list(self._cells)
+        if not keys:
+            return np.zeros((0, 3))
+        codes = np.array(keys, dtype=np.int64)
+        i = np.floor_divide(codes + _CELL_RADIX // 2, _CELL_RADIX)
+        j = codes - i * _CELL_RADIX
+        heights = [self._cell_height(key) for key in keys]
+        return np.column_stack([(i + 0.5) * self.cell, (j + 0.5) * self.cell, heights])
 
     def predict_landing(self, position, velocity, gravity: float, clearance: float,
                         step: float = 0.02, horizon: float = 15.0) -> tuple[np.ndarray, float] | None:

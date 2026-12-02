@@ -153,6 +153,23 @@ class LandingVisual:
     used: bool = True  # False: ignored (too noisy) or rejected
 
 
+@dataclass(frozen=True)
+class SpotWalk:
+    """The latest landing-spot prediction, for the viewer (sim only): the
+    arc from ``position`` and ``velocity`` walked to where it first met the
+    mapped ground, ``time_to_spot`` later (None: it met no mapped ground)."""
+
+    position: np.ndarray  # the robot's on the arc when the fit ran
+    velocity: np.ndarray
+    gravity: float
+    time_to_spot: float | None
+
+    def path(self, duration: float, step: float = 0.02) -> np.ndarray:
+        """Base positions along the arc from the fit to ``duration`` later (n x 3)."""
+        t = np.append(np.arange(0.0, duration, step), duration)[:, None]
+        return self.position + self.velocity * t - 0.5 * np.array([0.0, 0.0, self.gravity]) * t * t
+
+
 class LidarLandingReference:
     """Feeds the lidar points to the landing-plane fit.
 
@@ -174,6 +191,7 @@ class LidarLandingReference:
         self._point_sigma = point_sigma
         self._next_fit = 0.0
         self.visual: LandingVisual | None = None
+        self.walk: SpotWalk | None = None
         self.touchdown_time: float | None = None  # predicted, along the current arc
 
     def reset(self, time: float) -> None:
@@ -182,6 +200,7 @@ class LidarLandingReference:
         self._arc_time = None
         self._next_fit = time
         self.visual = None
+        self.walk = None
         self.touchdown_time = None
 
     def set_arc(self, arc_time: float, position, velocity) -> None:
@@ -204,6 +223,8 @@ class LidarLandingReference:
         self._next_fit = time + self.config.fit_period
         landing = self.map.predict_landing(position, velocity, gravity,
                                            self.config.touchdown_clearance)
+        self.walk = SpotWalk(np.array(position, float), np.array(velocity, float), gravity,
+                             None if landing is None else landing[1])
         if landing is None:
             self.plane.update(PlaneEstimate(False, timestamp=time))
             return

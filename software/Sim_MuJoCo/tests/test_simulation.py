@@ -39,7 +39,10 @@ from jumper_sim.ground_contact import FREE_FALL_DELAY
 from jumper_sim.pointcloud import PointCloudRecorder, read_arcs, read_ply, read_touchdowns
 from jumper_sim.telemetry import UdpTelemetry
 from jumper_sim.lidar import LIVOX_MID360
-from jumper_sim.visualization import draw_flight_target, draw_height_label, draw_landing_plane
+from jumper_sim.visualization import (
+    MAP_READ_RGBA, WALK_SEGMENTS, draw_flight_target, draw_height_label, draw_landing_map,
+    draw_landing_plane,
+)
 
 def mujoco_ray_distances(model, data, origin, directions, max_range):
     """Reference distances from MuJoCo's mj_multiRay (NaN for no hit)."""
@@ -376,6 +379,39 @@ class SimulationTests(unittest.TestCase):
         )
         small = mujoco.MjvScene(self.model, maxgeom=3)
         self.assertLessEqual(draw_landing_plane(small, simulation), 3)
+
+    def test_landing_map_overlay_shows_the_spot_walk_and_the_map(self) -> None:
+        simulation = JumperSimulation(self.model, self.data, "lqr")
+        self._throw(simulation, -4.0, 7.47, apex=3.0)
+        scene = mujoco.MjvScene(self.model, maxgeom=5000)
+        self.assertEqual(draw_landing_map(scene, simulation), 0)  # no prediction yet
+        reference = simulation.landing_reference
+        while (reference.walk is None or reference.walk.time_to_spot is None) and self.data.time < 6.0:
+            simulation.step()
+        walk = reference.walk
+        self.assertIsNotNone(walk.time_to_spot)
+        position, velocity = simulation.trajectory.state(float(self.data.time))
+        added = draw_landing_map(scene, simulation)
+        geoms = [scene.geoms[i] for i in range(added)]
+        lines = [g for g in geoms if g.type == mujoco.mjtGeom.mjGEOM_LINE]
+        self.assertTrue(0 < len(lines) <= WALK_SEGMENTS)
+        spot = next(g for g in geoms if g.type == mujoco.mjtGeom.mjGEOM_SPHERE)
+        end = walk.path(walk.time_to_spot)[-1]
+        np.testing.assert_allclose(spot.pos, end, atol=1e-5)
+        # The walk ends where the base comes within the clearance of the mapped ground.
+        ground = reference.map.height(*end[:2])
+        self.assertLessEqual(end[2] - reference.config.touchdown_clearance, ground + 1e-9)
+        label = next(g for g in geoms if g.type == mujoco.mjtGeom.mjGEOM_LABEL)
+        self.assertTrue(label.label.startswith(b"spot in") if isinstance(label.label, bytes)
+                        else label.label.startswith("spot in"))
+        tiles = [g for g in geoms if g.type == mujoco.mjtGeom.mjGEOM_BOX]
+        self.assertEqual(len(tiles), len(reference.map.cell_heights()))
+        self.assertTrue(any(np.allclose(t.rgba, MAP_READ_RGBA) for t in tiles))  # under the walk
+        small = mujoco.MjvScene(self.model, maxgeom=5)
+        self.assertEqual(draw_landing_map(small, simulation), 5)
+        simulation.estimated_airborne = False  # on the ground: nothing drawn
+        scene.ngeom = 0
+        self.assertEqual(draw_landing_map(scene, simulation), 0)
 
     def test_height_above_last_ground_contact_is_labelled(self) -> None:
         simulation = JumperSimulation(self.model, self.data, "lqr", gravity=EARTH_GRAVITY)

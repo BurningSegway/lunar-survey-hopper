@@ -12,6 +12,7 @@ import mujoco
 import numpy as np
 
 from jumper_sim import app, camera
+from jumper_sim.flight_phase import FlightPhase
 from jumper_sim.pointcloud import read_ply
 from jumper_sim.simulation import JumperSimulation, ReactionWheelTuning
 from jumper_sim.telemetry import TelemetryPayload
@@ -311,6 +312,33 @@ class LidarOptionTests(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaises(SystemExit), \
                     patch("sys.stderr", io.StringIO()):
                 parser.parse_args(flag)
+
+class SlowDescentTests(unittest.TestCase):
+    def test_options(self) -> None:
+        parser = app.build_argument_parser()
+        self.assertIsNone(parser.parse_args([]).slow_descent)
+        self.assertEqual(parser.parse_args(["--slow-descent"]).slow_descent, app.SLOW_DESCENT_RATE)
+        self.assertEqual(parser.parse_args(["--slow-descent", "0.25"]).slow_descent, 0.25)
+        self.assertFalse(parser.parse_args([]).show_landing_map)
+        self.assertTrue(parser.parse_args(["--show-landing-map"]).show_landing_map)
+        for rate in ("0", "1.5"):
+            with self.subTest(rate=rate), self.assertRaises(SystemExit), \
+                    patch("sys.stderr", io.StringIO()):
+                app.main(["--slow-descent", rate])
+
+    def test_slow_from_the_apex_to_the_impact(self) -> None:
+        for phase, airborne, expected in (
+            (FlightPhase.ASCENT, True, 1.0),
+            (FlightPhase.DESCENT, True, 0.1),
+            (FlightPhase.LANDING, True, 0.1),  # bounces too
+            (FlightPhase.LANDING, False, 1.0),  # on the ground after the impact
+            (FlightPhase.GROUND, False, 1.0),
+        ):
+            with self.subTest(phase=phase, airborne=airborne):
+                simulation = SimpleNamespace(phase=phase, estimated_airborne=airborne)
+                self.assertEqual(app.time_rate(simulation, 0.1), expected)
+                self.assertEqual(app.time_rate(simulation, None), 1.0)
+
 
 class RobotFollowerTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -109,6 +109,18 @@ class GroundMapTests(unittest.TestCase):
         self.assertLessEqual(float(np.hypot(every[:, 0] - 5.0, every[:, 1]).max()), 0.5)
         self.assertEqual(len(self.map.points_near((50.0, 0.0), 0.5, 1000)), 0)
 
+    def test_cell_heights_are_the_binned_cells_centres_and_medians(self) -> None:
+        ground = GroundMap(0.5, corridor=1.0)
+        ground.set_track((0.0, 0.0), (1.0, 0.0, 0.0))  # along +x from the origin
+        ground.add(np.array([[0.1, -0.2, 1.0], [0.3, -0.4, 2.0], [0.2, -0.1, 9.0],  # cell (0, -1)
+                             [-0.3, 0.2, 0.5],  # cell (-1, 0), on the half-disc behind
+                             [3.0, 5.0, 4.0]]))  # 5 m off the track: waits unbinned
+        self.assertTrue(math.isfinite(ground.height(0.2, -0.2)))  # a read bins the corridor
+        cells = ground.cell_heights()
+        np.testing.assert_allclose(cells[np.lexsort(cells.T[::-1])],
+                                   [[-0.25, 0.25, 0.5], [0.25, -0.25, 2.0]])
+        self.assertEqual(GroundMap(0.5).cell_heights().shape, (0, 3))
+
     def test_clear_forgets_the_jump(self) -> None:
         self.map.clear()
         self.assertEqual(self.map.count, 0)
@@ -148,7 +160,8 @@ class GroundMapCorridorTests(unittest.TestCase):
 
     def test_reads_along_the_jump_and_the_bounce_match_binning_all(self) -> None:
         rng = np.random.default_rng(3)
-        full, corridor = GroundMap(0.5), GroundMap(0.5, corridor=4.0)
+        # The corridor in use: its reads must match binning everything.
+        full, corridor = GroundMap(0.5), GroundMap(0.5, corridor=LandingReferenceConfig().map_corridor)
 
         def add(count):
             for points in self.batches(rng, count):

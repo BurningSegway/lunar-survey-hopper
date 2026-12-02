@@ -15,10 +15,20 @@ Drawn into a ``mujoco.MjvScene`` (the passive viewer's ``user_scn``):
 * cyan dots: a sample of the point cloud collected so far (with scanning
   on), refreshed at each touchdown;
 * a text label above the robot: its height above where it last touched the
-  ground.
+  ground;
+* with ``--show-landing-map`` (or ``--slow-descent``), how the landing spot
+  is found: the lidar's ground map (a flat tile per binned 0.5 m cell at
+  its median height; yellow under the arc the spot prediction walked,
+  grey elsewhere), the arc it walked from the robot (magenta to the spot, red
+  for its first seconds when it met no mapped ground) and the base's
+  position at the spot (magenta sphere), labelled with the time to it, the
+  robot's height above the fitted plane, the cells in the fit and whether
+  touchdown counts as near (LANDING).
 """
 
 from __future__ import annotations
+
+import math
 
 import mujoco
 import numpy as np
@@ -38,6 +48,15 @@ SCAN_RGBA = np.array([0.1, 0.9, 0.9, 0.8], dtype=np.float32)
 SCAN_POINT_RADIUS = 0.01
 HEIGHT_LABEL_OFFSET = 0.4  # m above the robot's base
 HEIGHT_LABEL_RGBA = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+MAP_CELL_RGBA = np.array([0.6, 0.6, 0.65, 0.35], dtype=np.float32)
+MAP_READ_RGBA = np.array([1.0, 0.85, 0.1, 0.75], dtype=np.float32)
+WALK_RGBA = np.array([0.9, 0.2, 0.9, 0.95], dtype=np.float32)
+WALK_MISS_RGBA = np.array([0.95, 0.15, 0.15, 0.95], dtype=np.float32)
+SPOT_RGBA = np.array([0.9, 0.2, 0.9, 0.5], dtype=np.float32)
+SPOT_RADIUS = 0.12
+WALK_MISS_HORIZON = 3.0  # s of the arc drawn when it met no mapped ground
+WALK_SEGMENTS = 60  # most line segments drawn for the walked arc
+MAP_LIFT = 0.02  # m, tiles drawn this far above their cell's median height
 
 
 def frame_from_normal(normal: np.ndarray) -> np.ndarray:
@@ -146,3 +165,57 @@ def draw_height_label(scene: mujoco.MjvScene, simulation: JumperSimulation) -> i
                         np.eye(3).ravel(), HEIGHT_LABEL_RGBA)
     geom.label = f"h = {height:.2f} m"
     return 1
+
+
+def draw_landing_map(scene: mujoco.MjvScene, simulation: JumperSimulation) -> int:
+    """Append the latest landing-spot prediction (walked arc, spot, label)
+    and the ground map it read, while the robot is airborne."""
+    reference = simulation.landing_reference
+    if reference is None or reference.walk is None or not simulation.estimated_airborne:
+        return 0
+    start = scene.ngeom
+    walk = reference.walk
+    found = walk.time_to_spot is not None
+    path = walk.path(walk.time_to_spot if found else WALK_MISS_HORIZON)
+    shown = path[np.unique(np.linspace(0, len(path) - 1, WALK_SEGMENTS + 1).astype(int))]
+    for a, b in zip(shown[:-1], shown[1:]):
+        line = _add_geom(scene)
+        if line is None:
+            return scene.ngeom - start
+        mujoco.mjv_initGeom(line, mujoco.mjtGeom.mjGEOM_LINE, np.zeros(3), np.zeros(3),
+                            np.eye(3).ravel(), WALK_RGBA if found else WALK_MISS_RGBA)
+        mujoco.mjv_connector(line, mujoco.mjtGeom.mjGEOM_LINE, 3.0, a, b)
+    if found:
+        spot = _add_geom(scene)
+        if spot is not None:
+            mujoco.mjv_initGeom(spot, mujoco.mjtGeom.mjGEOM_SPHERE,
+                                np.array([SPOT_RADIUS, 0.0, 0.0]), path[-1],
+                                np.eye(3).ravel(), SPOT_RGBA)
+        label = _add_geom(scene)
+        if label is not None:
+            mujoco.mjv_initGeom(label, mujoco.mjtGeom.mjGEOM_LABEL, np.zeros(3),
+                                path[-1] + (0.0, 0.0, 0.3), np.eye(3).ravel(), HEIGHT_LABEL_RGBA)
+            label.label = _spot_text(reference, walk.time_to_spot)
+    cell = reference.map.cell
+    read = {(math.floor(x / cell), math.floor(y / cell)) for x, y in path[:, :2]}
+    size = np.array([0.45 * cell, 0.45 * cell, 0.005])
+    for x, y, z in reference.map.cell_heights():
+        if not math.isfinite(z):
+            continue
+        tile = _add_geom(scene)
+        if tile is None:
+            break
+        rgba = MAP_READ_RGBA if (math.floor(x / cell), math.floor(y / cell)) in read else MAP_CELL_RGBA
+        mujoco.mjv_initGeom(tile, mujoco.mjtGeom.mjGEOM_BOX, size,
+                            np.array([x, y, z + MAP_LIFT]), np.eye(3).ravel(), rgba)
+    return scene.ngeom - start
+
+
+def _spot_text(reference, time_to_spot: float) -> str:
+    text = f"spot in {time_to_spot:.2f} s"
+    estimate = reference.plane.last_estimate
+    if estimate is None or not estimate.valid:
+        cells = 0 if estimate is None else estimate.points
+        return f"{text}, no fit ({cells} cells)"
+    near = "  LANDING" if reference.plane.touchdown_close(estimate.height) else ""
+    return f"{text}, h = {estimate.height:.2f} m, {estimate.points} cells{near}"

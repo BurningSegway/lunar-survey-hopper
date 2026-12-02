@@ -107,6 +107,15 @@ Options:
   noisier with fewer points (landing benchmark: touchdown misalignment median
   0.47 deg, p90 1.21, against 0.29 and 0.84 at 10 %), so use it for watching
   and the default for measurements.
+- `--slow-descent [RATE]` plays the descent in slow motion: from the apex to
+  the impact (airborne in DESCENT or LANDING, bounces too, i.e. while the
+  landing spot is predicted) the simulation runs at RATE x the wall clock
+  (default 0.15; the rest of the hop runs in real time). It also turns on
+  `--show-landing-map`. On the hop to (16, 5) that is 7.8 s of sim time, so
+  ~52 s of viewing at 0.15.
+- `--show-landing-map` draws how the landing spot is found (see "Landing
+  plane"): the lidar's ground map, the arc walked to the spot, the spot
+  and a label.
 - The belly camera's live window opens with the viewer (`--no-camera-window`
   turns it off). `--camera-video` records each jump to `camera/jump.mp4`
   (`--camera-fps FPS`, default 30), `--camera-interval S` saves a still
@@ -630,8 +639,9 @@ The landing reference uses every lidar point of the current jump
 counts too:
 
 1. while airborne, each lidar batch goes into a ground map of the jump
-   (0.5 m grid; emptied when a jump starts). Only the cells within 4 m of
-   the arc's ground track (`map_corridor`) are sorted into the grid as the
+   (0.5 m grid; emptied when a jump starts). Only the cells within 2 m of
+   the arc's ground track (`map_corridor`; a band each side of the track
+   and a half-disc behind its start) are sorted into the grid as the
    points arrive; the others' points wait unsorted and are sorted in when a
    bounce's arc passes near them (at its first fit, only from the 8 m tiles
    near it). The map is only read within ~1.5 m of the track, so the
@@ -639,7 +649,12 @@ counts too:
    identical over full hops with a bounce, and in the landing and contact
    benchmarks), while the map costs ~85 % less: in the air the viewer
    loop went from 37 to 58 fps (5th percentile 18 -> 45 fps,
-   `framerate_benchmark`, GPU);
+   `framerate_benchmark`, GPU). The corridor was 4 m; 2 m (2026-12-02) is
+   still margin (the spot walk and the fit read cells centred within
+   ~0.75 m of the track): the hop to (16, 5) is bit-identical (155 fits,
+   final state) and so is the landing benchmark, with 42 % fewer sorted
+   cells (1915 -> 1117); the sorting time barely changes (229 -> 216 ms
+   over the hop: it is per point, whichever cell the point goes to);
 2. every 50 ms during descent (or, without the hop reference, whenever
    airborne), the hop's ballistic arc is followed to where the base first
    comes within 0.3 m of the mapped ground: the predicted landing spot. The
@@ -678,6 +693,24 @@ In the viewer: the disc is the latest fit at the predicted landing spot
 (orange = it updated the reference, grey = not used or held in contact), the
 green arrow is the reference normal, and the blue dots are a sample of the
 lidar points used.
+
+With `--show-landing-map` (or `--slow-descent`), while airborne, the latest
+spot prediction is drawn too: a flat tile per binned 0.5 m map cell at its
+median height (grey; yellow under the arc the prediction walked; points
+outside the 2 m corridor wait unbinned and are not drawn, so the tiles are
+exactly what the robot has sorted), the walked arc
+from the robot (magenta up to the spot; red for its first 3 s when it met no
+mapped ground) and a magenta sphere where the base is when it meets the
+ground (0.3 m above it). Its label gives the time to the spot, the robot's
+height above the fitted plane (h, the robot's height on the arc minus the
+plane's at the spot), the fine cells (6.25 cm) in the fit (or "no fit" below
+12) and `LANDING` once touchdown counts as near (h < 1 m or < 0.3 s at the
+descent rate measured over the fits). Measured on the hop to (16, 5): up to
+~1160 geoms, 3.4 ms per drawn frame (median; up to 19 ms when many cells
+change; with the old 4 m corridor ~2000 geoms, 6.2 / 42 ms), so at real
+time it costs some frame rate; in slow motion there is plenty of time. On that hop the arc's last 18 cells are yellow at the apex,
+shrinking to 1 at touchdown; LANDING arms at h = 2.0 m (0.24 s to the spot,
+the time rule).
 
 Measured (`landing_benchmark`: 36 thrown Moon hops onto 1-17 deg slopes,
 5 m long, apex 3/6/10 m above the spot, attitude disturbed by up to 15 deg;
