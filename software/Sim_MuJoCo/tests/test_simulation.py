@@ -173,21 +173,23 @@ class SimulationTests(unittest.TestCase):
         start_flight = simulation.flight_reference.start_flight
 
         def record(attitude, *args):
-            started.append((np.array(attitude), self.data.qpos[qa + 3 : qa + 7].copy()))
             start_flight(attitude, *args)
+            held_reference = simulation.flight_reference.update(
+                FlightPhase.TAKEOFF, np.zeros(3), 0.0, lambda yaw: (1.0, 0.0, 0.0, 0.0))
+            started.append((np.array(attitude), self.data.qpos[qa + 3 : qa + 7].copy(),
+                            np.array(held_reference)))
 
         simulation.flight_reference.start_flight = record
         simulation.handle_key("space")
         while not started and self.data.time < 5.0:
             simulation.step()
-        held, at_start = started[0]
+        held, at_start, held_reference = started[0]
         np.testing.assert_allclose(held, before)
         angle = lambda a, b: math.degrees(2.0 * math.acos(min(1.0, abs(float(a @ b)))))
         self.assertGreater(angle(at_start, before), 1.0)  # the push turned the body
-        reference = simulation.flight_reference.update(
-            FlightPhase.TAKEOFF, np.zeros(3), 0.0, lambda yaw: (1.0, 0.0, 0.0, 0.0), 0.001
-        )
-        np.testing.assert_allclose(np.array(reference), before, atol=0.01)
+        # TAKEOFF holds it (the reference has no rate limit, so check it
+        # before an ASCENT update moves it to the target).
+        np.testing.assert_allclose(held_reference, before, atol=1e-12)
 
     def test_friction_tuning_matches_model_wheel_damping(self) -> None:
         for joint_id in self.simulation.ids.wheel_joints:
@@ -589,11 +591,14 @@ class SimulationTests(unittest.TestCase):
         ground = simulation._ground_height(*target)
         np.testing.assert_allclose(simulation.flight_reference.active_target, (*target, ground + 0.15))
         # On target at the apex (the robot's bottom, in the middle of the
-        # side lidar's band). On this short (~1.6 m) Earth hop of the 4.2 kg
-        # cube: LQI 3.0 deg (3.0 in the descent; the LQR without integrator
-        # 0.2), PID 1.2 deg (6.4 deg in the descent; 7.5 deg at
-        # the apex on the old 6 kg model).
-        self.assertLess(math.degrees(errors[-1]), 5.0 if controller == "lqr" else 10.0)
+        # side lidar's band). This short Earth hop leaves little time to
+        # settle: without the reference rate limit (2026-12-07) the jump to
+        # the target at control start saturates the wheels, LQR 2.7 deg, PID
+        # 17.9 deg (6.0 with the old 180 deg/s slew). Earth hops track poorly
+        # with or without it (6 targets 2-6 m: end-of-ascent error median
+        # LQR 4.3 -> 5.6 deg, PID 7.4 -> 18.5); the springs are to be
+        # revisited, only the Moon hop is tuned for now (user, 2026-12-07).
+        self.assertLess(math.degrees(errors[-1]), 5.0 if controller == "lqr" else 20.0)
         # On target in the descent until the landing turn is due: it starts on
         # the first sample on which the turn takes as long as the time left.
         # (This short Earth hop falls ~0.58 s from its apex, less than the
@@ -603,8 +608,8 @@ class SimulationTests(unittest.TestCase):
         turn = simulation.flight_reference.turn_time(angle)
         self.assertLessEqual(left, turn)
         self.assertGreater(left, turn - 0.01)
-        if descent_errors:
-            self.assertLess(math.degrees(max(descent_errors)), 5.0 if controller == "lqr" else 12.0)
+        if descent_errors:  # PID 18.2 deg without the rate limit (see above)
+            self.assertLess(math.degrees(max(descent_errors)), 5.0 if controller == "lqr" else 20.0)
         # The viewer's red line of sight stays exactly while the target is tracked.
         self.assertIn((True, True), sight_line)
         self.assertIn((False, False), sight_line)

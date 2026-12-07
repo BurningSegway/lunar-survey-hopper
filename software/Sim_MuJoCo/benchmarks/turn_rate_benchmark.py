@@ -6,7 +6,9 @@ The robot jumps straight up (Moon). Two modes:
 command the controller holds the attitude the robot jumped with (instead of
 the hop reference); ``START_DELAY`` (1 s) after the cutoff its reference
 steps by an angle about the tested axis (``--angles``, default 170, 90, 45,
-30, 20 and 10 deg). The reference is the step's end attitude straight away (no slew):
+30, 20 and 10 deg). The reference is the step's end attitude straight away (no slew;
+``--slew DEG_S`` moves it there at most that fast, as the hop reference's
+180 deg/s slew did in flight until 2026-12-07):
 a reference several full turns away is the same quaternion as one under
 180 deg away (the error quaternion takes the shorter way), so 170 deg is
 the largest step the controller sees. Each step is watched for
@@ -76,6 +78,7 @@ from jumper_sim.controller import (
     wheel_effective_inertia,
 )
 from jumper_sim.cube_model import WHEEL_MOTOR
+from jumper_sim.flight_reference import slew_quaternion
 from jumper_sim.lidar import LIVOX_MID360
 from jumper_sim.simulation import MOON_GRAVITY, JumperSimulation
 
@@ -202,8 +205,23 @@ class TurnRateSimulation(JumperSimulation):
         self.wheel_commands = [0.0, 0.0, 0.0]  # -1 / 0 / +1, set by the open-loop test
         self.override = False  # open loop: the wheel commands replace the controller
         self.reference_override: tuple[float, float, float, float] | None = None
+        self.reference_slew: float | None = None  # rad/s; None: steps straight to the override
+        self.slewed_reference: tuple[float, float, float, float] | None = None
+
+    def step(self) -> None:
+        if self.reference_override is None or self.reference_slew is None:
+            self.slewed_reference = None
+        elif self.slewed_reference is None:  # a fresh override (the jump's hold) starts there
+            self.slewed_reference = self.reference_override
+        else:
+            self.slewed_reference = tuple(slew_quaternion(
+                self.slewed_reference, self.reference_override,
+                self.reference_slew * float(self.model.opt.timestep)))
+        super().step()
 
     def reference_quaternion(self) -> tuple[float, float, float, float]:
+        if self.slewed_reference is not None:
+            return self.slewed_reference
         if self.reference_override is not None:
             return self.reference_override
         return super().reference_quaternion()
@@ -370,10 +388,12 @@ def step_list(axes: list[int], angles: list[float], directions: str = "both") ->
 
 
 def run_controller_test(axes: list[int], gains: list[str], angles: list[float], motor: str = "sim",
-                        view: bool = False, directions: str = "both") -> list[dict]:
+                        view: bool = False, directions: str = "both",
+                        slew_deg_s: float | None = None) -> list[dict]:
     results: list[dict] = []
     for gain in gains:
         sim = make_sim(motor, gain)
+        sim.reference_slew = None if slew_deg_s is None else math.radians(slew_deg_s)
         data = sim.data
         max_torque = wheel_effective_inertia(sim.tuning) * sim.tuning.max_wheel_acceleration
         pacer = Pacer(sim, view)
@@ -654,11 +674,15 @@ def main() -> None:
     parser.add_argument("--directions", choices=tuple(DIRECTIONS), default="both",
                         help="controller mode: turn each angle both ways (out and back) or one way only")
     parser.add_argument("--motor", choices=("sim", "bench"), default="sim")
+    parser.add_argument("--slew", type=float, default=None, metavar="DEG_S",
+                        help="controller mode: move the reference to each step's end at most this "
+                        "fast (the hop reference slews at 180); default: straight there")
     parser.add_argument("--view", action="store_true", help="open the MuJoCo viewer (real time)")
     args = parser.parse_args()
     axes = [AXES.index(a) for a in args.axes]
     if args.mode == "controller":
-        results = run_controller_test(axes, args.gain, args.angles, args.motor, args.view, args.directions)
+        results = run_controller_test(axes, args.gain, args.angles, args.motor, args.view, args.directions,
+                                      args.slew)
     else:
         results = run_test(axes, args.motor, args.view)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)

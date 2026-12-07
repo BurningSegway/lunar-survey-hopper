@@ -294,7 +294,8 @@ from 10 m 0.20 deg (0.32). On the target-tracking Earth hop test it is
 3.0 deg off at the apex and at most 3.0 deg in the descent (previous LQR
 0.2 deg at the apex; pure integrator 5.9 deg in the descent). The reference's
 rate is followed up to 1 rad/s (`REFERENCE_RATE_FEEDFORWARD_LIMIT`): faster,
-such as the 180 deg/s slew that catches up at lift-off, counts as error.
+such as a jump in the reference at control start or at the turn to the
+landing plane, counts as error.
 
 ## One hop process for both controllers
 
@@ -416,8 +417,30 @@ the red line of sight stays in the viewer for as long as the target is
 tracked. The landing reference is level until the ground at the predicted
 landing spot has been fitted, then its plane ("Landing reference from the
 lidar"), which keeps updating through LANDING until the moment of impact.
-The reference slews at most 180 deg/s, so the controller never sees a
-reference step.
+The reference has no rate limit: it is the desired attitude itself, so
+only the controller (and the motors' 1.94 N*m) limits how fast the robot
+turns (user's choice, 2026-12-07). It used to slew at most 180 deg/s.
+Measured with the limit -> without (28 Moon hops: the 14 below and 14 more
+targets 7-30 m away; z steps of `turn_rate_benchmark --slew 180`):
+
+| | 180 deg/s | no limit |
+|---|---|---|
+| benchmark turn to within 2 deg, 20 / 40 / 90 / 120 deg | 0.51 / 0.68 / 1.00 / 1.13 s | 0.63 / 0.70 / 0.85 / 0.96 s |
+| hops within 2 deg at impact | 11 of 28 | 3 of 28 |
+| error at impact, median / p90 / max | 2.02 / 2.94 / 3.28 deg | 2.52 / 3.09 / 3.55 deg |
+| landing turns < 50 deg (19 hops), median error | 2.00 deg | 2.64 deg |
+| landing turns >= 50 deg (9 hops), median error | 2.56 deg | 2.27 deg |
+| peak wheel torque in flight (first 14 hops) | 0.75-0.97 N*m | 1.94 N*m (the motor limit) |
+| peak body rate (first 14 hops) | 163-206 deg/s | 193-268 deg/s |
+
+The limit sped up turns under ~50 deg (the controller follows a moving
+reference's rate, up to 1 rad/s, while a step only reads as error) and
+slowed larger ones (body rate held under ~180 deg/s); the switch formula was
+fitted to unlimited steps. 90 deg/s left the largest turns unfinished
+(6.6 deg at impact), 360 deg/s was no better than no limit. Landing
+benchmark: median 0.37 deg either way, p90 1.47 -> 1.41, max 4.99 -> 5.08;
+contact benchmark (gated drops): median 0.35 -> 0.22 deg, max 0.57 -> 0.84,
+tip-overs 1 -> 2 (the 6 m drop at (-4, 7.5)), spawn hop 1.58 -> 2.18 deg.
 
 Measured (14 Moon hops to targets 5-27 m away, 2026-11-26), against the
 earlier rule (tracking for half the ascent's time into the descent):
@@ -433,7 +456,7 @@ earlier rule (tracking for half the ascent's time into the descent):
 Without a margin the turn is just not finished on some hops: the impact
 comes 15-35 ms before the predicted touchdown (the spot is where the base is
 0.3 m above the mapped ground), and in flight the turn is a little slower
-than the benchmark's steps (the reference slews, the wheels hold momentum
+than the benchmark's steps (the reference slewed then, the wheels hold momentum
 from the tracking). The landing benchmark (thrown hops, no target) is
 identical; the contact benchmark's gated spawn hop lands at 1.46 deg (was
 0.17).
@@ -894,7 +917,8 @@ Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
     (default 170, 90, 45, 30, 20, 10 deg; 170 deg stands for "many turns
     away": the error quaternion takes the shorter way, so a reference
     several turns away is the same as one under 180 deg), straight away
-    (no slew). Each step is watched for 1 s, held until the body settles,
+    (no slew; `--slew DEG_S` rate-limits it, as the hop reference did
+    until 2026-12-07). Each step is watched for 1 s, held until the body settles,
     and turned back the other way (`--directions positive`/`negative`:
     one way only, each step from where the last one settled). Per step: the angle turned in the first
     second, the time until the attitude stays within 5 and 2 deg,

@@ -73,11 +73,11 @@ IMU_START_SETTLE_TIME = 0.01
 MIN_ARC_TIME = FLIGHT_DEBOUNCE
 PATH_PERIOD = 0.02  # s between samples of the plotted paths
 # The LQR follows the reference's rotation up to this rate [rad/s] (target
-# tracking turns slower); beyond it, e.g. while the reference slews 180 deg/s
-# to catch up at lift-off, the rest counts as error: chasing such a slew at
-# full rate overshot by 20 deg when it stopped (short Earth hop to a close
-# target: 0.2 deg off at the apex with 1 rad/s, 7 deg uncapped, 2.8 deg
-# without following the reference's rate).
+# tracking turns slower); beyond it, e.g. a jump in the reference (control
+# start, the turn to the landing plane), the rest counts as error: chasing
+# the old 180 deg/s reference slew at full rate overshot by 20 deg when it
+# stopped (short Earth hop to a close target: 0.2 deg off at the apex with
+# 1 rad/s, 7 deg uncapped, 2.8 deg without following the reference's rate).
 REFERENCE_RATE_FEEDFORWARD_LIMIT = 1.0
 TARGET_GEOM = "target_object"
 TARGET_PARKED_DEPTH = 100.0  # m below the terrain while no target is set
@@ -715,7 +715,6 @@ class JumperSimulation:
                 self.data.site_xpos[self._lidar_site],
                 self.yaw_reference,
                 self.landing_reference.reference_quaternion,
-                float(self.model.opt.timestep),
                 attitude=tuple(float(v) for v in self.data.qpos[qa + 3 : qa + 7]),
                 time_to_impact=self.time_to_impact(),
             )

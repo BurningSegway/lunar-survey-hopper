@@ -204,6 +204,15 @@ class FlightReferenceTests(unittest.TestCase):
         negated = tuple(-v for v in target)
         np.testing.assert_allclose(slew_quaternion(target, negated, 0.01), target, atol=1e-12)
 
+    def test_reference_goes_straight_to_the_desired_attitude(self) -> None:
+        # No rate limit (2026-12-07): the turn to the landing plane is one step.
+        reference = FlightReference(FlightReferenceConfig(), target=(2.0, 0.0))
+        reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
+        camera = np.array([0.0, 0.0, 2.0])
+        tilted = (math.cos(math.radians(30)), math.sin(math.radians(30)), 0.0, 0.0)  # 60 deg
+        q = reference.update(FlightPhase.LANDING, camera, 0.0, lambda yaw: tilted)
+        np.testing.assert_allclose(q, tilted, atol=1e-12)
+
     def test_default_target_is_ahead_of_take_off(self) -> None:
         config = FlightReferenceConfig(default_target_distance=3.0)
         np.testing.assert_allclose(
@@ -235,87 +244,87 @@ class FlightReferenceTests(unittest.TestCase):
         np.testing.assert_allclose(reference.active_target, (51.0, 0.0, 24.15))
 
     def test_ascent_tracks_descent_follows_landing_reference(self) -> None:
-        reference = FlightReference(FlightReferenceConfig(slew_rate=math.radians(1e6)),
+        reference = FlightReference(FlightReferenceConfig(),
                                     target=(2.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         camera = np.array([0.0, 0.0, 2.0])
-        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL, DT)
+        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL)
         self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
         plane = (math.cos(0.05), math.sin(0.05), 0.0, 0.0)
-        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT,
+        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
                              attitude=q, time_to_impact=0.0)  # the landing turn is due
         np.testing.assert_allclose(q, plane, atol=1e-12)
         # Flights not started by a jump (bounces) never track.
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=False)
-        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL, DT)
+        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL)
         np.testing.assert_allclose(q, LEVEL, atol=1e-12)
 
 
     def test_target_tracked_until_the_landing_turn_is_due(self) -> None:
-        config = FlightReferenceConfig(slew_rate=math.radians(1e6))
+        config = FlightReferenceConfig()
         reference = FlightReference(config, target=(2.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         camera = np.array([0.0, 0.0, 2.0])
         plane = (math.cos(0.05), math.sin(0.05), 0.0, 0.0)
-        tracked = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: plane, DT)
+        tracked = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: plane)
         angle = attitude_angle(tracked, plane)
         self.assertAlmostEqual(angle, 47.6, delta=0.1)  # 45 deg to the target, plane tilted 5.7 deg
         turn = config.turn_time_base + config.turn_time_per_degree * angle
         self.assertAlmostEqual(reference.turn_time(angle), turn)
         # No time to impact yet, or more than the turn takes: still on the target.
         for left in (None, 5.0, turn + 0.01):
-            q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT,
+            q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
                                  attitude=tracked, time_to_impact=left)
             self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
             self.assertTrue(reference.tracking_target(FlightPhase.DESCENT))
         # As soon as the turn takes as long as the time left: the landing reference.
-        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT,
+        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
                              attitude=tracked, time_to_impact=turn - 0.001)
         np.testing.assert_allclose(q, plane, atol=1e-12)
         self.assertFalse(reference.tracking_target(FlightPhase.DESCENT))
         self.assertAlmostEqual(reference.landing_turn_start[0], angle)
         self.assertAlmostEqual(reference.landing_turn_start[1], turn - 0.001)
         # It stays turned, even if a later prediction leaves more time.
-        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT,
+        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
                              attitude=tracked, time_to_impact=5.0)
         np.testing.assert_allclose(q, plane, atol=1e-12)
         # A smaller angle turns later: 0 deg needs only the base time.
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         self.assertIsNone(reference.landing_turn_start)
-        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT,
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
                          attitude=plane, time_to_impact=config.turn_time_base + 0.001)
         self.assertTrue(reference.tracking_target(FlightPhase.DESCENT))
-        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT,
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
                          attitude=plane, time_to_impact=config.turn_time_base - 0.001)
         self.assertFalse(reference.tracking_target(FlightPhase.DESCENT))
         # LANDING (touchdown near) never tracks.
         self.assertFalse(reference.tracking_target(FlightPhase.LANDING))
 
     def test_turn_time_margin_starts_the_landing_turn_earlier(self) -> None:
-        config = FlightReferenceConfig(slew_rate=math.radians(1e6), turn_time_margin=0.15)
+        config = FlightReferenceConfig(turn_time_margin=0.15)
         reference = FlightReference(config, target=(2.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         camera = np.array([0.0, 0.0, 2.0])
         due = config.turn_time_base + 0.15  # attitude already on the plane: 0 deg
-        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL, DT,
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL,
                          attitude=LEVEL, time_to_impact=due + 0.001)
         self.assertTrue(reference.tracking_target(FlightPhase.DESCENT))
-        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL, DT,
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL,
                          attitude=LEVEL, time_to_impact=due - 0.001)
         self.assertFalse(reference.tracking_target(FlightPhase.DESCENT))
 
     def test_holds_the_lift_off_heading_in_flight(self) -> None:
-        reference = FlightReference(FlightReferenceConfig(slew_rate=math.radians(1e6)),
+        reference = FlightReference(FlightReferenceConfig(),
                                     target=(0.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.3, track=True)
         camera = np.array([0.0, 0.0, 2.0])  # straight above the target: no tilt
         for _ in range(int(1.0 / DT)):
-            q = reference.update(FlightPhase.ASCENT, camera, 0.3, lambda yaw: LEVEL, DT)
+            q = reference.update(FlightPhase.ASCENT, camera, 0.3, lambda yaw: LEVEL)
         self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
         heading = quaternion_to_matrix(q)[:, 0]
         self.assertAlmostEqual(math.atan2(heading[1], heading[0]), 0.3, places=6)
         q = reference.update(FlightPhase.LANDING, camera, 0.3,
-                             lambda yaw: (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)), DT)
+                             lambda yaw: (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)))
         np.testing.assert_allclose(q, (math.cos(0.15), 0.0, 0.0, math.sin(0.15)), atol=1e-9)
 
 class JumpAimTests(unittest.TestCase):

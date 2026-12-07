@@ -3,12 +3,14 @@ import unittest
 
 import numpy as np
 
+from benchmarks.lqr_benchmark import MODEL_PATH
 from benchmarks.turn_rate_benchmark import (
     Settle,
     TurnManoeuvre,
     attitude_distance,
     bang_bang_time,
     fit_turn_time,
+    make_sim,
     rotated,
     step_list,
 )
@@ -102,6 +104,29 @@ class ControllerStepTest(unittest.TestCase):
         self.assertEqual(positive, [(2, 90), (2, 10)])
         negative = [(k, round(math.degrees(a))) for k, a in step_list([0, 2], [10.0], "negative")]
         self.assertEqual(negative, [(0, -10), (2, -10)])
+
+
+@unittest.skipUnless((MODEL_PATH.parent / "terrain_height.bin").is_file(), "needs the generated terrain")
+class SlewedReferenceTest(unittest.TestCase):
+    def test_reference_moves_at_most_the_slew_rate_to_the_step_end(self):
+        sim = make_sim("sim")
+        sim.reference_slew = math.radians(180.0)
+        held = np.array([1.0, 0.0, 0.0, 0.0])
+        target = rotated(held, np.array([0.0, 0.0, 1.0]), math.radians(90.0))
+        sim.reference_override = tuple(held)
+        sim.step()
+        np.testing.assert_allclose(sim.reference_quaternion(), held)  # a fresh override starts there
+        sim.reference_override = tuple(target)
+        dt = float(sim.model.opt.timestep)
+        for n in range(1, 502):
+            sim.step()
+            turned = attitude_distance(np.array(sim.reference_quaternion()), held)
+            self.assertLessEqual(turned, 180.0 * dt * n + 1e-6)
+        # 90 deg at 180 deg/s: there after 0.5 s
+        self.assertAlmostEqual(attitude_distance(np.array(sim.reference_quaternion()), target), 0.0, places=6)
+        sim.reference_slew = None
+        sim.step()
+        np.testing.assert_allclose(sim.reference_quaternion(), target)  # without a slew: the override
 
 
 if __name__ == "__main__":

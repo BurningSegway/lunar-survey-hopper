@@ -21,9 +21,10 @@
   keeps aligning with the ground to the end. Without a time to impact, the
   target is tracked until LANDING (touchdown near).
 * Heading in flight: the yaw reference (the lift-off heading) throughout.
-* The commanded reference never jumps: it slews towards the desired one at
-  ``slew_rate`` (also at lift-off, starting from the attitude the robot left
-  the ground with), so the controller is not hit with large reference steps.
+* The commanded reference is the desired one, with no rate limit: only the
+  controller limits how fast the robot turns (user's choice, 2026-12-07; it
+  used to slew at 180 deg/s, which made landing turns under ~50 deg faster
+  and larger ones slower, see README "Hop phases and attitude reference").
 
 Pure numpy; meant to run unchanged on the robot.
 """
@@ -47,7 +48,6 @@ class FlightReferenceConfig:
     # Tilt up to which the tracking reference keeps the heading by projection;
     # beyond it the frame tilts on without twist (look_at_quaternion).
     heading_tilt: float = math.radians(60.0)
-    slew_rate: float = math.radians(180.0)  # rad/s, max reference rotation rate
     # Default target when none is set: this far ahead of the take-off point
     # along the heading.
     default_target_distance: float = 3.0  # m
@@ -114,7 +114,10 @@ def attitude_angle(q1: Quaternion, q2: Quaternion) -> float:
 
 
 def slew_quaternion(current: Quaternion, desired: Quaternion, max_angle: float) -> Quaternion:
-    """Rotate ``current`` towards ``desired`` by at most ``max_angle`` [rad]."""
+    """Rotate ``current`` towards ``desired`` by at most ``max_angle`` [rad].
+
+    The hop reference no longer slews (2026-12-07); the turn-rate benchmark's
+    ``--slew`` uses this to reproduce it."""
     q0 = np.asarray(current, float)
     q1 = np.asarray(desired, float)
     dot = float(q0 @ q1)
@@ -181,9 +184,9 @@ class FlightReference:
                      track: bool) -> None:
         """Called at lift-off; ``track`` is True for flights started by a jump.
 
-        ``attitude`` is held in TAKEOFF and is where the reference starts
-        from: on a jump the attitude at the jump command (before the push
-        turned the body), on a bounce the attitude at lift-off.
+        ``attitude`` is held in TAKEOFF: on a jump the attitude at the jump
+        command (before the push turned the body), on a bounce the attitude
+        at lift-off.
         """
         self.commanded = tuple(float(v) for v in attitude)
         self.tracking = track
@@ -200,7 +203,7 @@ class FlightReference:
         return self.config.turn_time_base + self.config.turn_time_per_degree * angle_deg
 
     def update(self, phase: FlightPhase, sensor_position: np.ndarray, yaw_reference: float,
-               landing_reference: Callable[[float], Quaternion], dt: float,
+               landing_reference: Callable[[float], Quaternion],
                attitude: Quaternion | None = None,
                time_to_impact: float | None = None) -> Quaternion:
         """``landing_reference(yaw)``: the landing attitude with that heading;
@@ -221,7 +224,7 @@ class FlightReference:
                                          self.config.heading_tilt)
         else:  # DESCENT once the landing turn is due, LANDING
             desired = landing
-        self.commanded = slew_quaternion(self.commanded, desired, self.config.slew_rate * dt)
+        self.commanded = tuple(float(v) for v in desired)
         return self.commanded
 
     def tracking_target(self, phase: FlightPhase) -> bool:
