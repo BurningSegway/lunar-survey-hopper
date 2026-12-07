@@ -290,6 +290,15 @@ above the ground (starting in it, the firm foot ejects the robot).
   touchdown (take-off spin stays stored in them; > ~4 rad/s leaves none).
   Fixes the open item below (tipping after touchdown on steep spots).
 
+- Reference twist, an alternative (discussed 2026-12-07, not adopted: the
+  user kept the held world heading): build every reference as the attitude
+  at control start q0, tilted the shortest way until body z is the wanted
+  axis: q_d = q_s * q0, q_s = normalise([1 + z0.z_d, z0 x z_d]),
+  z0 = R(q0) e_z. No twist about the body's own z relative to q0, no
+  heading projection and no 60 deg special case (singular only at a full
+  flip, a target above the robot's top); near level it gives almost the
+  same reference. Was implemented and unit-tested, then reverted before
+  measuring.
 - Jump height (user, 2026-12-07, for later): the springs should jump higher
   in both gravities. Earth hops are short and track the target poorly
   whatever the reference rate (6 Earth targets 2-6 m, end-of-ascent error
