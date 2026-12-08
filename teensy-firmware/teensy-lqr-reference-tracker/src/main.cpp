@@ -23,6 +23,7 @@ enum TelemetryChannelId : size_t {
   TLM_FLIGHT,
   TLM_EULER,
   TLM_QUAT,
+  TLM_QUAT_REF,
   TLM_ACCEL,
   TLM_BUS_VOLTAGE,
   TLM_WHEELS,
@@ -40,7 +41,8 @@ TelemetryChannel telemetryChannels[] = {
   { "flight",       "AccelerationMagnitude Airborne",                           true  },
   { "euler",        "Roll Pitch Yaw",                                           false },
   { "quat",         "q-w q-x q-y q-z",                                          false },
-  { "accel",        "AccelX AccelY AccelZ",                                     false },
+  { "quat_ref",     "qref-w qref-x qref-y qref-z",                              false },
+  { "accel",       "AccelX AccelY AccelZ",                                     false },
   { "bus_voltage",  "BusVoltage",                                               false },
   { "wheels",       "odrv0-pos odrv0-vel odrv1-pos odrv1-vel odrv2-pos odrv2-vel", false },
   { "burn",         "AccLinE AccLinN AccLinU VelE VelN VelU PosE PosN PosU",    false },
@@ -1089,6 +1091,12 @@ void loop() {
       Telemetry::value(Serial, "q-x", quaternion_wxyz[1], 5);
       Telemetry::value(Serial, "q-y", quaternion_wxyz[2], 5);
       Telemetry::value(Serial, "q-z", quaternion_wxyz[3], 5);
+    }
+    if (telemetry.on(TLM_QUAT_REF)) {  // LQR reference attitude, scalar-first, same frame as q
+      Telemetry::value(Serial, "qref-w", q_ref_wxyz[0], 5);
+      Telemetry::value(Serial, "qref-x", q_ref_wxyz[1], 5);
+      Telemetry::value(Serial, "qref-y", q_ref_wxyz[2], 5);
+      Telemetry::value(Serial, "qref-z", q_ref_wxyz[3], 5);
     }
     if (telemetry.on(TLM_ACCEL)) {
       Telemetry::value(Serial, "AccelX", acceleration[0], 2);
