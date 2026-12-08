@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""Plot telemetry CSV files from the dashboard with matplotlib, with Vicon aligned to the estimator.
+
+Reads both CSV formats the dashboard writes:
+  * Export CSV button:  wide,  timestamp_s,<name1>,<name2>,...  (blank cells = no sample)
+  * Record button:      long,  timestamp_s,name,value             (name 'log' = console lines, ignored)
+
+Time on the plots is seconds since the first row of the file.
+
+Vicon alignment
+---------------
+The trajectory estimate (PosE/N/U, VelE/N/U, Pred*) is in ENU with the launch point as origin,
+and the attitude q-w..q-z rotates body -> ENU (Xsens frame). Vicon gives ViconX/Y/Z in its own
+world frame (Z up) and ViconQw..Qz, segment -> Vicon world. As in the dashboard, the two frames
+differ by a rotation about the vertical plus the origin:
+
+    p_ENU = Rz(offset) * (p_vicon - p_vicon(origin))
+    q_ENU = qz(offset) (x) q_vicon                     (attitude: segment -> ENU)
+
+This assumes the Vicon object's local axes are defined along the IMU body axes (see
+software/vicon_bridge/README.md). The IMU heading drifts and can be reset by the firmware,
+so by default the offset is found again for every hop (--align hop):
+  * origin: the Vicon position where the hopper was last at rest before the launch
+    (same rule as the dashboard: <5 mm of motion over 0.15 s, searched up to 2 s back);
+  * offset: the heading of q_IMU (x) q_vicon^-1 averaged over 0.3 s at that resting moment,
+    so the Vicon heading equals the IMU heading at launch.
+Each hop's alignment holds from 2.5 s before its launch until 2.5 s before the next launch.
+When the IMU heading jumps (a firmware heading reset, >10 deg in one sample), the heading offset
+is estimated again just after the jump, keeping the hop's origin.
+
+Vicon timestamps: the Pi stamps each Vicon frame when it arrives over UDP. By default the script
+subtracts ViconLatencyMs, which puts frames that arrived in a burst back at their real spacing
+(--raw-vicon-time keeps the arrival times).
+
+The derived Vicon columns added to the data are:
+  ViconE, ViconN, ViconU          aligned position [m]
+  ViconVelE, ViconVelN, ViconVelU velocity from the aligned position [m/s]
+  Vicon-q-w .. Vicon-q-z          attitude, segment -> ENU
+  ViconRoll, ViconPitch, ViconYaw Z-Y-X Euler angles [deg], same convention as Roll/Pitch/Yaw
+  ViconYawOffset                  the heading offset in use [deg]
+  AttErr                          angle between IMU and Vicon attitude [deg]
+  AttErrRoll/Pitch/Yaw            IMU vs Vicon error as Euler angles [deg]
+
+LQR error quaternion: the firmware prints only the vector part of q_e = conj(q_ref) (x) q (scalar >= 0).
+The script rebuilds the scalar part, recovers q_ref = q (x) conj(q_e), and adds:
+  QeRoll, QePitch, QeYaw          q_e as Z-Y-X Euler angles [deg] (attitude relative to the reference);
+                                  blank while the controller is off (the firmware then repeats the last q_e;
+                                  detected because q (x) conj(q_e) is then no longer the level q_ref)
+  RefRoll, RefPitch, RefYaw       the commanded attitude q_ref (x) r as Euler angles [deg], r from the
+                                  r-x..z columns (lqr_ref channel) if recorded, else r = 0 (q_ref itself)
+  ViconQeRoll/Pitch/Yaw           the same error with the aligned Vicon attitude in place of the IMU's
+
+Examples
+--------
+  python plot_telemetry.py telemetry.csv                      # overview: position, velocity, attitude, trajectories
+  python plot_telemetry.py telemetry.csv --list               # columns and the hops that were found
+  python plot_telemetry.py telemetry.csv --hop 2              # the same figures for hop 2 only
+  python plot_telemetry.py telemetry.csv -c PosU,PredU,ViconU -c Roll,ViconRoll -c BusVoltage
+  python plot_telemetry.py telemetry.csv -c "Vicon*" --t0 300 --t1 320
+  python plot_telemetry.py telemetry.csv --align global --yaw-offset 30 --align-at 290
+  python plot_telemetry.py telemetry.csv --hop 1 --save plots   # write PNGs instead of opening windows
+
+Needs numpy and matplotlib:  pip install numpy matplotlib
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import fnmatch
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+
+# --------------------------------------------------------------------------- #
+# Loading
+# --------------------------------------------------------------------------- #
+Series = dict[str, tuple[np.ndarray, np.ndarray]]   # name -> (t [s], value)
+
+
+def load_csv(path: Path) -> tuple[Series, float]:
+    """Return {name: (t, v)} with t relative to the first timestamp, and that first timestamp."""
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        if [h.strip() for h in header] == ["timestamp_s", "name", "value"]:
+            raw = _load_long(reader)
+        else:
+            raw = _load_wide(header, reader)
+    if not raw:
+        sys.exit(f"{path}: no numeric data")
+    t0 = min(t[0] for t, _ in raw.values())
+    return {n: (t - t0, v) for n, (t, v) in raw.items()}, t0
+
+
+def _load_wide(header, reader) -> Series:
+    names = [h.strip() for h in header[1:]]
+    ts: list[list[float]] = [[] for _ in names]
+    vs: list[list[float]] = [[] for _ in names]
+    for row in reader:
+        if not row:
+            continue
+        try:
+            t = float(row[0])
+        except ValueError:
+            continue
+        for i, cell in enumerate(row[1:len(names) + 1]):
+            if cell:
+                try:
+                    vs[i].append(float(cell))
+                    ts[i].append(t)
+                except ValueError:
+                    pass
+    return {n: _sorted(ts[i], vs[i]) for i, n in enumerate(names) if ts[i]}
+
+
+def _load_long(reader) -> Series:
+    ts: dict[str, list[float]] = {}
+    vs: dict[str, list[float]] = {}
+    for row in reader:
+        if len(row) < 3 or row[1] == "log":
+            continue
+        try:
+            t, v = float(row[0]), float(row[2])
+        except ValueError:
+            continue
+        ts.setdefault(row[1], []).append(t)
+        vs.setdefault(row[1], []).append(v)
+    return {n: _sorted(ts[n], vs[n]) for n in ts}
+
+
+def _sorted(t, v):
+    t, v = np.asarray(t, float), np.asarray(v, float)
+    order = np.argsort(t, kind="stable")
+    return t[order], v[order]
+
+
+def joint(s: Series, *names: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Samples where all the named series have a value at the same timestamp: (t, N x k)."""
+    if any(n not in s for n in names):
+        return None
+    t = s[names[0]][0]
+    for n in names[1:]:
+        t = np.intersect1d(t, s[n][0])
+    if not len(t):
+        return None
+    cols = [s[n][1][np.searchsorted(s[n][0], t)] for n in names]
+    return t, np.column_stack(cols)
+
+
+# --------------------------------------------------------------------------- #
+# Quaternions (scalar first, [w, x, y, z]), arrays of shape (N, 4)
+# --------------------------------------------------------------------------- #
+def qnorm(q):
+    return q / np.linalg.norm(q, axis=-1, keepdims=True)
+
+
+def qconj(q):
+    return q * np.array([1, -1, -1, -1])
+
+
+def qmul(a, b):
+    aw, ax, ay, az = np.moveaxis(a, -1, 0)
+    bw, bx, by, bz = np.moveaxis(b, -1, 0)
+    return np.stack([aw * bw - ax * bx - ay * by - az * bz,
+                     aw * bx + ax * bw + ay * bz - az * by,
+                     aw * by - ax * bz + ay * bw + az * bx,
+                     aw * bz + ax * by - ay * bx + az * bw], axis=-1)
+
+
+def qyaw(psi):
+    psi = np.asarray(psi, float)
+    return np.stack([np.cos(psi / 2), 0 * psi, 0 * psi, np.sin(psi / 2)], axis=-1)
+
+
+def q_to_euler_deg(q):
+    """Z-Y-X roll, pitch, yaw in degrees (as quatToEulerDeg in the dashboard / the firmware)."""
+    w, x, y, z = np.moveaxis(q, -1, 0)
+    roll = np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = np.arcsin(np.clip(2 * (w * y - z * x), -1, 1))
+    yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return np.degrees(np.stack([roll, pitch, yaw], axis=-1))
+
+
+def rot_z(points, psi):
+    """Rotate (N, 3) points about Z by psi (scalar or (N,)) radians."""
+    c, s = np.cos(psi), np.sin(psi)
+    x, y, z = points.T
+    return np.column_stack([c * x - s * y, s * x + c * y, z])
+
+
+def wrap_deg(a):
+    return (np.asarray(a) + 180) % 360 - 180
+
+
+# --------------------------------------------------------------------------- #
+# Hops (from the estimator)
+# --------------------------------------------------------------------------- #
+@dataclass
+class Hop:
+    index: int
+    t_launch: float     # first sample of the burn (PosE/N/U leaves 0)
+    t_cutoff: float     # Airborne 0 -> 1
+    flight_time: float  # predicted, from FlightTime (nan if missing)
+
+    @property
+    def t_end(self):
+        ft = self.flight_time if np.isfinite(self.flight_time) else 1.0
+        return self.t_cutoff + ft
+
+
+def find_hops(s: Series) -> list[Hop]:
+    pos = joint(s, "PosE", "PosN", "PosU")
+    if pos is None or "Airborne" not in s:
+        return []
+    tp, P = pos
+    zero = np.linalg.norm(P, axis=1) < 1e-6
+    ta, a = s["Airborne"]
+    rises = np.flatnonzero((a[:-1] < 0.5) & (a[1:] >= 0.5)) + 1
+    hops = []
+    for k in rises:
+        tc = ta[k]
+        before = np.flatnonzero(zero & (tp < tc))
+        if not len(before):
+            continue
+        i = before[-1] + 1                     # first sample after the last resting one
+        if i >= len(tp) or tc - tp[i] > 2.0:   # no burn found just before the cutoff
+            continue
+        ft = np.nan
+        if "FlightTime" in s:
+            tf, vf = s["FlightTime"]
+            j = np.searchsorted(tf, tc + 0.05)
+            if j < len(tf) and tf[j] - tc < 0.5:
+                ft = vf[j]
+        hops.append(Hop(len(hops) + 1, tp[i], tc, ft))
+    return hops
+
+
+# --------------------------------------------------------------------------- #
+# Vicon alignment
+# --------------------------------------------------------------------------- #
+REST_WINDOW_S = 0.15
+REST_TOL_M = 0.005
+REST_SEARCH_S = 2.0
+OFFSET_AVG_S = 0.3
+SEGMENT_PRE_S = 2.5
+YAW_RESET_DEG = 10.0
+REF_LEVEL_TOL_DEG = 0.5   # q_e counts as live when the q_ref it implies is this close to level
+
+
+def vicon_rest_before(tv, pv, tL) -> int:
+    """Last Vicon frame at or before tL that has been still for REST_WINDOW_S (dashboard rule)."""
+    iL = np.searchsorted(tv, tL, side="right") - 1
+    if iL < 0:
+        return 0
+    k = iL
+    while k >= 0 and tv[iL] - tv[k] <= REST_SEARCH_S:
+        if k < iL and tv[k + 1] - tv[k] > 0.25:
+            break
+        j0 = np.searchsorted(tv, tv[k] - REST_WINDOW_S)
+        win = slice(j0, k + 1)
+        if j0 > 0 and np.all(np.diff(tv[win]) <= 0.25) and \
+                np.all(np.linalg.norm(pv[win] - pv[k], axis=1) <= REST_TOL_M):
+            return k
+        k -= 1
+    return iL
+
+
+@dataclass
+class Alignment:
+    t_start: float           # valid from this time (inclusive)
+    origin: np.ndarray       # Vicon position subtracted [m]
+    q_off: np.ndarray        # Vicon world -> ENU rotation (quaternion)
+    yaw_off_deg: float
+    label: str
+
+
+def heading_offset(s: Series, t_a: float, t_b: float) -> tuple[np.ndarray, float] | None:
+    """Mean rotation q_IMU (x) q_vicon^-1 over [t_a, t_b]: full quaternion and its heading [deg]."""
+    qi = joint(s, "q-w", "q-x", "q-y", "q-z")
+    qv = joint(s, "ViconQw", "ViconQx", "ViconQy", "ViconQz")
+    if qi is None or qv is None:
+        return None
+    ti, Qi = qi
+    tv, Qv = qv
+    m = (ti >= t_a) & (ti <= t_b)
+    if m.sum() < 1:   # widen to the nearest IMU sample
+        m = np.zeros_like(ti, bool)
+        m[np.argmin(np.abs(ti - t_b))] = True
+    ti, Qi = ti[m], qnorm(Qi[m])
+    j = np.clip(np.searchsorted(tv, ti), 1, len(tv) - 1)
+    j -= (ti - tv[j - 1]) < (tv[j] - ti)
+    ok = np.abs(tv[j] - ti) < 0.05
+    if not ok.any():
+        return None
+    D = qmul(Qi[ok], qconj(qnorm(Qv[j[ok]])))
+    D *= np.where(D[:, :1] < 0, -1, 1)   # same hemisphere before averaging
+    D = qnorm(D.mean(axis=0, keepdims=True))[0]
+    return D, float(q_to_euler_deg(D)[2])
+
+
+def build_alignments(s: Series, hops: list[Hop], args) -> list[Alignment]:
+    tv, pv = joint(s, "ViconX", "ViconY", "ViconZ")
+    fixed = args.yaw_offset
+
+    def make(t_start, t_ref, label):
+        i0 = vicon_rest_before(tv, pv, t_ref)
+        origin = pv[i0]
+        if fixed is not None:
+            yaw = fixed
+            q_off = qyaw(np.radians(yaw))
+        else:
+            h = heading_offset(s, tv[i0] - OFFSET_AVG_S, tv[i0])
+            if h is None:
+                print(f"{label}: no IMU + Vicon attitude at t={tv[i0]:.2f}, using heading offset 0", file=sys.stderr)
+                yaw, q_off = 0.0, qyaw(0.0)
+            else:
+                q_full, yaw = h
+                q_off = q_full if args.att_align == "full" else qyaw(np.radians(yaw))
+        return Alignment(t_start, origin, q_off, yaw, label)
+
+    if args.align == "none":
+        return [Alignment(-np.inf, np.zeros(3), qyaw(0.0), 0.0, "none")]
+    if args.align == "global" or not hops:
+        if args.align == "hop":
+            print("no hops found, aligning once (--align global)", file=sys.stderr)
+        t_ref = args.align_at
+        if t_ref is None:   # first moment with both Vicon and IMU attitude
+            t_ref = tv[0]
+            if "q-w" in s:
+                t_ref = max(tv[0], s["q-w"][0][0]) + OFFSET_AVG_S
+        return [make(-np.inf, t_ref, f"global @ {t_ref:.2f} s")]
+
+    out = []
+    for k, h in enumerate(hops):
+        if h.t_launch < tv[0] - 0.25 or h.t_launch > tv[-1]:
+            continue   # no Vicon at this launch
+        t_start = -np.inf if not out else h.t_launch - SEGMENT_PRE_S
+        out.append(make(t_start, h.t_launch, f"hop {h.index}"))
+    if not out:
+        print("no hop has Vicon data at its launch, aligning once (--align global)", file=sys.stderr)
+        return [make(-np.inf, tv[0] + OFFSET_AVG_S, "global")]
+    return add_heading_resets(s, out, fixed is None, args.att_align)
+
+
+def add_heading_resets(s: Series, aligns: list[Alignment], estimate: bool, att_align: str) -> list[Alignment]:
+    """The firmware can reset the IMU heading (Yaw jumps by more than YAW_RESET_DEG between two
+    samples). Re-estimate the heading offset just after each reset; the position origin stays."""
+    if not estimate or "Yaw" not in s:
+        return aligns
+    ty, y = s["Yaw"]
+    k = np.flatnonzero((np.abs(wrap_deg(np.diff(y))) > YAW_RESET_DEG) & (np.diff(ty) < 0.1)) + 1
+    out = list(aligns)
+    for tj in ty[k]:
+        cur = max((a for a in out if a.t_start <= tj), key=lambda a: a.t_start, default=out[0])
+        h = heading_offset(s, tj + 0.05, tj + 0.05 + OFFSET_AVG_S)
+        if h is None:
+            continue
+        q_full, yaw = h
+        q_off = q_full if att_align == "full" else qyaw(np.radians(yaw))
+        out.append(Alignment(tj, cur.origin, q_off, yaw, f"{cur.label.split(' +')[0]} + IMU heading reset"))
+    return sorted(out, key=lambda a: a.t_start)
+
+
+def apply_vicon_latency(s: Series):
+    """Move every Vicon* sample back by ViconLatencyMs: the Pi stamps UDP frames on arrival, and
+    frames that Vicon delivers late arrive in bursts 1-2 ms apart. Minus the latency they are evenly spaced."""
+    if "ViconLatencyMs" not in s:
+        return
+    tl, lat = s["ViconLatencyMs"]
+    for n in [n for n in s if n.startswith("Vicon")]:
+        t, v = s[n]
+        t = t - np.interp(t, tl, lat) / 1000.0
+        s[n] = _sorted(t, v)
+
+
+def local_slope(t, p, width):
+    """d p / d t by a least-squares line over +-width/2 around each sample (not across gaps > 0.1 s).
+
+    The timestamps are taken on the Pi, so some jitter remains even after the latency correction;
+    a fit over a time window is much less noisy than sample-to-sample differences."""
+    run = np.cumsum(np.r_[0, np.diff(t) > 0.1])            # run id per sample
+    lo = np.searchsorted(t, t - width / 2)
+    hi = np.searchsorted(t, t + width / 2, side="right")
+    run_start = np.searchsorted(run, run, side="left")
+    run_end = np.searchsorted(run, run, side="right")
+    lo, hi = np.maximum(lo, run_start), np.minimum(hi, run_end)
+    tc = t - t[0]
+
+    def csum(x):
+        return np.concatenate([np.zeros((1,) + x.shape[1:]), np.cumsum(x, axis=0)])
+
+    S1 = (hi - lo).astype(float)
+    St, Stt = csum(tc), csum(tc * tc)
+    St, Stt = St[hi] - St[lo], Stt[hi] - Stt[lo]
+    Sp, Stp = csum(p), csum(tc[:, None] * p)
+    Sp, Stp = Sp[hi] - Sp[lo], Stp[hi] - Stp[lo]
+    den = S1 * Stt - St * St
+    with np.errstate(invalid="ignore", divide="ignore"):
+        v = (S1[:, None] * Stp - St[:, None] * Sp) / den[:, None]
+    v[(S1 < 3) | (den <= 1e-12)] = np.nan
+    return v
+
+
+def add_vicon_columns(s: Series, aligns: list[Alignment], vel_window: float):
+    pos = joint(s, "ViconX", "ViconY", "ViconZ")
+    if pos is None:
+        return
+    tv, pv = pos
+    starts = np.array([a.t_start for a in aligns])
+    seg = np.clip(np.searchsorted(starts, tv, side="right") - 1, 0, len(aligns) - 1)
+    origin = np.array([a.origin for a in aligns])[seg]
+    q_off = np.array([a.q_off for a in aligns])[seg]
+    yaw = np.radians([a.yaw_off_deg for a in aligns])[seg]
+
+    p = rot_z(pv - origin, yaw)
+    for i, n in enumerate("ENU"):
+        s[f"Vicon{n}"] = (tv, p[:, i])
+    s["ViconYawOffset"] = (tv, np.degrees(yaw))
+
+    # velocity: differentiate in the Vicon frame (continuous across alignment changes), then rotate
+    v = rot_z(local_slope(tv, pv, vel_window), yaw)
+    for i, n in enumerate("ENU"):
+        s[f"ViconVel{n}"] = (tv, v[:, i])
+
+    att = joint(s, "ViconQw", "ViconQx", "ViconQy", "ViconQz")
+    if att is None:
+        return
+    ta, qv = att
+    seg = np.clip(np.searchsorted(starts, ta, side="right") - 1, 0, len(aligns) - 1)
+    qe = qnorm(qmul(np.array([a.q_off for a in aligns])[seg], qnorm(qv)))
+    # q and -q are the same rotation: use the sign of the IMU quaternion closest in time, so the
+    # components can be compared on one plot
+    imu = joint(s, "q-w", "q-x", "q-y", "q-z")
+    if imu is not None:
+        ti, qi = imu
+        k = np.clip(np.searchsorted(ti, ta), 0, len(ti) - 1)
+        qe *= np.where(np.sum(qe * qi[k], axis=1, keepdims=True) < 0, -1, 1)
+    else:
+        qe *= np.where(qe[:, :1] < 0, -1, 1)
+    for i, n in enumerate("wxyz"):
+        s[f"Vicon-q-{n}"] = (ta, qe[:, i])
+    e = q_to_euler_deg(qe)
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[f"Vicon{n}"] = (ta, e[:, i])
+
+    imu = joint(s, "q-w", "q-x", "q-y", "q-z")
+    if imu is None:
+        return
+    ti, qi = imu
+    j = np.clip(np.searchsorted(ta, ti), 1, len(ta) - 1)
+    j -= (ti - ta[j - 1]) < (ta[j] - ti)
+    ok = (np.abs(ta[j] - ti) < 0.05) & (ti >= ta[0]) & (ti <= ta[-1])
+    if not ok.any():
+        return
+    err = qmul(qconj(qe[j[ok]]), qnorm(qi[ok]))   # Vicon -> IMU body rotation
+    err *= np.where(err[:, :1] < 0, -1, 1)
+    s["AttErr"] = (ti[ok], np.degrees(2 * np.arccos(np.clip(err[:, 0], -1, 1))))
+    ee = q_to_euler_deg(err)
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[f"AttErr{n}"] = (ti[ok], ee[:, i])
+
+
+# --------------------------------------------------------------------------- #
+# Plotting
+# --------------------------------------------------------------------------- #
+def add_qe_columns(s: Series):
+    """Euler angles of the LQR error quaternion q_e = conj(q_ref) (x) q, and of q_ref itself."""
+    qe = joint(s, "qe-x", "qe-y", "qe-z")
+    if qe is None:
+        return
+    te, v = qe
+    w = np.sqrt(np.clip(1 - np.sum(v * v, axis=1), 0, 1))[:, None]
+    Qe = qnorm(np.hstack([w, v]))
+
+    # The firmware only updates q_e while the controller runs (controlActive) and otherwise keeps
+    # printing the last value. q_ref is always level (yaw only, captureReferenceAttitude()), so
+    # q_ref = q (x) conj(q_e) is level for a live sample and tilted for a held q_e: that tells them apart.
+    imu = joint(s, "q-w", "q-x", "q-y", "q-z")
+    live = np.ones(len(te), bool)
+    t = qref = None
+    if imu is not None:
+        ti, qi = imu
+        common = np.intersect1d(te, ti)    # printed in the same telemetry line
+        ie, ii = np.searchsorted(te, common), np.searchsorted(ti, common)
+        qr = qnorm(qmul(qnorm(qi[ii]), qconj(Qe[ie])))
+        qr *= np.where(qr[:, :1] < 0, -1, 1)
+        level = np.degrees(2 * np.arcsin(np.clip(np.hypot(qr[:, 1], qr[:, 2]), 0, 1))) < REF_LEVEL_TOL_DEG
+        live = np.zeros(len(te), bool)
+        live[ie[level]] = True
+        t, qref = common[level], qr[level]
+
+    e = q_to_euler_deg(Qe)
+    e[~live] = np.nan
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[f"Qe{n}"] = (te, e[:, i])
+    if t is None or not len(t):
+        return
+    # Commanded attitude: q_ref (x) r, with r = [r-x, r-y, r-z] the reference for q_e (lqr_ref
+    # channel, reference-tracker firmware). Without those columns r = 0, i.e. q_ref itself.
+    qcmd = qref
+    rr = joint(s, "r-x", "r-y", "r-z")
+    if rr is not None:
+        tr, rv = rr
+        j = np.searchsorted(tr, t, side="right") - 1          # last r printed at or before t
+        r = np.where((j >= 0)[:, None], rv[np.maximum(j, 0)], 0.0)
+        rq = np.hstack([np.sqrt(np.clip(1 - np.sum(r * r, axis=1), 0, 1))[:, None], r])
+        qcmd = qnorm(qmul(qref, rq))
+    e = q_to_euler_deg(qcmd)
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[f"Ref{n}"] = (t, e[:, i])
+
+    vic = joint(s, "Vicon-q-w", "Vicon-q-x", "Vicon-q-y", "Vicon-q-z")
+    if vic is None:
+        return
+    tv, qv = vic
+    k = np.clip(np.searchsorted(t, tv, side="right") - 1, 0, len(t) - 1)   # latest q_ref
+    k1 = np.minimum(k + 1, len(t) - 1)
+    jump = np.abs(qmul(qconj(qref[k]), qref[k1])[:, 0]) < np.cos(np.radians(1.0) / 2)
+    # only while the controller is running, and not across a q_ref change (IMU heading reset)
+    ok = (tv >= t[0]) & (tv - t[k] < 0.05) & ~jump
+    if not ok.any():
+        return
+    qve = qmul(qconj(qref[k[ok]]), qv[ok])
+    qve *= np.where(qve[:, :1] < 0, -1, 1)
+    e = q_to_euler_deg(qve)
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[f"ViconQe{n}"] = (tv[ok], e[:, i])
+
+
+def resolve(s: Series, pattern: str) -> list[str]:
+    pattern = pattern.strip()
+    if pattern in s:
+        return [pattern]
+    hits = [n for n in s if fnmatch.fnmatchcase(n, pattern)]
+    if not hits:   # tolerate missing hyphens (q-w / qw, omega-x / omegax) and case
+        key = pattern.replace("-", "").lower()
+        hits = [n for n in s if fnmatch.fnmatchcase(n.replace("-", "").lower(), key)]
+    return hits
+
+
+def window(t, v, t0, t1):
+    m = (t >= t0) & (t <= t1)
+    return t[m], v[m]
+
+
+def plot_line(ax, s, name, t0, t1, **kw):
+    if name not in s:
+        return False
+    t, v = window(*s[name], t0, t1)
+    if not len(t):
+        return False
+    # break the line at gaps so separated data is not joined
+    gap = np.flatnonzero(np.diff(t) > 0.5)
+    if len(gap):
+        t = np.insert(t, gap + 1, np.nan)
+        v = np.insert(v, gap + 1, np.nan)
+    ax.plot(t, v, label=name, **kw)
+    return True
+
+
+STYLE = {   # estimator solid, Vicon dashed in a matching colour family
+    "est": dict(lw=1.4),
+    "pred": dict(lw=1.2, ls=":"),
+    "ref": dict(lw=1.6, ls="-.", alpha=0.9),
+    "vicon": dict(lw=1.2, ls="--"),
+}
+
+
+def mark_hops(ax, hops, t0, t1):
+    for h in hops:
+        if t0 <= h.t_launch <= t1:
+            ax.axvline(h.t_launch, color="0.6", lw=0.8, ls=":")
+        if t0 <= h.t_cutoff <= t1:
+            ax.axvspan(h.t_cutoff, min(h.t_end, t1), color="C7", alpha=0.08, lw=0)
+
+
+def finish_axes(fig, axes, title, hops, t0, t1):
+    for ax in axes:
+        mark_hops(ax, hops, t0, t1)
+        ax.grid(True, alpha=0.3)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="upper left", fontsize=8, ncol=3, framealpha=0.7)
+    axes[-1].set_xlabel("time [s]")
+    axes[-1].set_xlim(t0, t1)
+    fig.suptitle(title)
+    fig.align_ylabels(axes)
+
+
+def fig_columns(plt, s, groups, t0, t1, hops, title):
+    fig, axes = plt.subplots(len(groups), 1, sharex=True, squeeze=False, figsize=(12, 2.4 * len(groups) + 1))
+    axes = axes[:, 0]
+    for ax, names in zip(axes, groups):
+        for n in names:
+            kw = STYLE["vicon"] if n.startswith("Vicon") else STYLE["pred"] if n.startswith("Pred") else STYLE["est"]
+            plot_line(ax, s, n, t0, t1, **kw)
+    finish_axes(fig, axes, title, hops, t0, t1)
+    fig.tight_layout()
+    return fig
+
+
+def fig_triplet(plt, s, rows, ylabel, t0, t1, hops, title):
+    """rows: list of (axis name, [(column, style, colour)])"""
+    fig, axes = plt.subplots(len(rows), 1, sharex=True, figsize=(12, 7.5))
+    for ax, (axname, cols) in zip(axes, rows):
+        for n, style, color in cols:
+            plot_line(ax, s, n, t0, t1, color=color, **STYLE[style])
+        ax.set_ylabel(f"{axname} {ylabel}")
+    finish_axes(fig, axes, title, hops, t0, t1)
+    fig.tight_layout()
+    return fig
+
+
+def fig_trajectory(plt, s, hops, t0, t1, title):
+    """Per hop: launch -> landing, estimator (burn + prediction) vs Vicon, in 3D and top view."""
+    shown = [h for h in hops if h.t_end >= t0 and h.t_launch <= t1]
+    if not shown:
+        return None
+    fig = plt.figure(figsize=(13, 6))
+    ax3 = fig.add_subplot(1, 2, 1, projection="3d")
+    ax2 = fig.add_subplot(1, 2, 2)
+    for k, h in enumerate(shown):
+        c = f"C{k % 10}"
+        a, b = h.t_launch - 0.05, h.t_end + 0.6
+        lab = f"hop {h.index}"
+        pos = joint(s, "PosE", "PosN", "PosU")
+        pred = joint(s, "PredE", "PredN", "PredU")
+        est = []
+        if pos is not None:
+            t, P = pos
+            m = (t >= a) & (t <= h.t_cutoff)
+            est.append(P[m])
+        if pred is not None:
+            t, P = pred
+            m = (t >= h.t_cutoff) & (t <= h.t_end)
+            if m.any():
+                P = P[m]
+                P = P[np.r_[True, P[1:, 2] >= 0]]   # stop at the ground
+                est.append(P)
+        if est:
+            E = np.vstack([np.zeros((1, 3))] + est)
+            ax3.plot(*E.T, color=c, lw=1.6, label=f"{lab} estimate")
+            ax2.plot(E[:, 0], E[:, 1], color=c, lw=1.6, label=f"{lab} estimate")
+            ax2.plot(E[-1, 0], E[-1, 1], "x", color=c, ms=8)
+        vic = joint(s, "ViconE", "ViconN", "ViconU")
+        if vic is not None:
+            t, V = vic
+            m = (t >= a - 0.5) & (t <= b)
+            if m.any():
+                V = V[m]
+                ax3.plot(*V.T, color=c, lw=1.2, ls="--", label=f"{lab} Vicon")
+                ax2.plot(V[:, 0], V[:, 1], color=c, lw=1.2, ls="--", label=f"{lab} Vicon")
+                ax2.plot(V[-1, 0], V[-1, 1], "o", color=c, ms=4, mfc="none")
+    ax3.set_xlabel("E [m]"); ax3.set_ylabel("N [m]"); ax3.set_zlabel("U [m]")
+    _equal_3d(ax3)
+    ax2.set_xlabel("E [m]"); ax2.set_ylabel("N [m]")
+    ax2.set_aspect("equal", adjustable="datalim")
+    ax2.grid(True, alpha=0.3)
+    ax2.plot(0, 0, "k+", ms=10)
+    ax2.legend(fontsize=8, loc="best")
+    ax2.set_title("top view (x: predicted landing, o: Vicon end)", fontsize=10)
+    fig.suptitle(title)
+    fig.tight_layout()
+    return fig
+
+
+def _equal_3d(ax):
+    lims = np.array([ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()])
+    c, r = lims.mean(axis=1), (lims[:, 1] - lims[:, 0]).max() / 2
+    ax.set_xlim3d(c[0] - r, c[0] + r)
+    ax.set_ylim3d(c[1] - r, c[1] + r)
+    ax.set_zlim3d(max(lims[2, 0], c[2] - r), max(lims[2, 0], c[2] - r) + 2 * r)
+
+
+def overview(plt, s, hops, t0, t1, tag):
+    figs = []
+    rows = [(n, [(f"Pos{n}", "est", "C0"), (f"Pred{n}", "pred", "C1"), (f"Vicon{n}", "vicon", "C3")]) for n in "ENU"]
+    figs.append(("position", fig_triplet(plt, s, rows, "[m]", t0, t1, hops, f"Position, ENU from launch{tag}")))
+    rows = [(n, [(f"Vel{n}", "est", "C0"), (f"ViconVel{n}", "vicon", "C3")]) for n in "ENU"]
+    figs.append(("velocity", fig_triplet(plt, s, rows, "[m/s]", t0, t1, hops, f"Velocity{tag}")))
+    rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"AttErr{n}", "pred", "C2")])
+            for n in ["Roll", "Pitch", "Yaw"]]
+    figs.append(("attitude", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
+                                         f"Attitude (Z-Y-X Euler, body -> ENU){tag}")))
+    if "RefRoll" in s:
+        r = "r-x..z" if "r-x" in s else "r = 0 (r-x..z not recorded)"
+        rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")])
+                for n in ["Roll", "Pitch", "Yaw"]]
+        figs.append(("reference", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
+                                              f"Attitude vs reference q_ref*r, {r}; reference shown while the controller runs{tag}")))
+    if "QeRoll" in s:
+        rows = [(n, [(f"Qe{n}", "est", "C0"), (f"ViconQe{n}", "vicon", "C3")]) for n in ["Roll", "Pitch", "Yaw"]]
+        figs.append(("qe", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
+                                       f"Error to the reference attitude, q_e = conj(q_ref) q (Z-Y-X Euler){tag}")))
+    f = fig_trajectory(plt, s, hops, t0, t1, f"Trajectories{tag}")
+    if f is not None:
+        figs.append(("trajectory", f))
+    return figs
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("csv", type=Path, help="CSV from the dashboard (Export CSV or a recording)")
+    ap.add_argument("-c", "--cols", action="append", metavar="A,B,...",
+                    help="one subplot with these columns overlaid (wildcards allowed, e.g. 'Vicon*'); repeat for more subplots")
+    ap.add_argument("--list", action="store_true", help="list the columns and hops, then exit")
+    ap.add_argument("--hop", type=int, help="only show hop N (1-based, see --list)")
+    ap.add_argument("--t0", type=float, help="start time [s since file start]")
+    ap.add_argument("--t1", type=float, help="end time [s since file start]")
+    ap.add_argument("--align", choices=["hop", "global", "none"], default="hop",
+                    help="Vicon -> ENU alignment: per hop at launch (default), once, or raw Vicon frame")
+    ap.add_argument("--yaw-offset", type=float, metavar="DEG",
+                    help="use this heading offset instead of estimating it from the attitudes")
+    ap.add_argument("--align-at", type=float, metavar="T",
+                    help="with --align global: time [s] of the alignment (origin + heading); default: start of Vicon data")
+    ap.add_argument("--att-align", choices=["yaw", "full"], default="yaw",
+                    help="attitude alignment: heading only (default), or full rotation so attitudes match exactly at the alignment moment")
+    ap.add_argument("--vel-window", type=float, default=0.05, metavar="S",
+                    help="Vicon velocity: fit a line over this many seconds around each frame (default 0.05)")
+    ap.add_argument("--raw-vicon-time", action="store_true",
+                    help="keep the Pi arrival times of the Vicon frames (default: subtract ViconLatencyMs)")
+    ap.add_argument("--save", type=Path, metavar="DIR", help="save PNGs to DIR instead of showing windows")
+    args = ap.parse_args(argv)
+
+    s, t_first = load_csv(args.csv)
+    if not args.raw_vicon_time:
+        apply_vicon_latency(s)
+    hops = find_hops(s)
+    aligns = []
+    if joint(s, "ViconX", "ViconY", "ViconZ") is not None:
+        aligns = build_alignments(s, hops, args)
+        add_vicon_columns(s, aligns, args.vel_window)
+    add_qe_columns(s)
+
+    if args.list:
+        print(f"{args.csv}  (t = 0 at unix time {t_first:.3f})\n")
+        print(f"{'column':24s} {'samples':>8s} {'from':>9s} {'to':>9s} {'min':>10s} {'max':>10s}")
+        for n in sorted(s, key=str.lower):
+            t, v = s[n]
+            print(f"{n:24s} {len(t):8d} {t[0]:9.2f} {t[-1]:9.2f} {np.nanmin(v):10.4g} {np.nanmax(v):10.4g}")
+        print("\nhops:" if hops else "\nno hops found (needs PosE/N/U and Airborne)")
+        for h in hops:
+            print(f"  {h.index}: launch {h.t_launch:8.2f} s  cutoff {h.t_cutoff:8.2f} s  flight {h.flight_time:.3f} s")
+        if aligns:
+            print("\nVicon alignment:")
+            for a in aligns:
+                print(f"  {a.label:16s} from {a.t_start:9.2f} s  heading offset {a.yaw_off_deg:8.2f} deg  "
+                      f"origin {np.round(a.origin, 3)}")
+        return
+
+    if args.hop is not None:
+        match = [h for h in hops if h.index == args.hop]
+        if not match:
+            sys.exit(f"no hop {args.hop}; there are {len(hops)} (see --list)")
+        h = match[0]
+        t0, t1 = h.t_launch - 1.0, h.t_end + 1.5
+        tag = f" - hop {h.index}"
+        hops_shown = [h]
+    else:
+        t_all = np.concatenate([t for t, _ in s.values()])
+        t0, t1 = t_all.min(), t_all.max()
+        tag, hops_shown = "", hops
+    t0 = args.t0 if args.t0 is not None else t0
+    t1 = args.t1 if args.t1 is not None else t1
+
+    import matplotlib
+    if args.save:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    if args.cols:
+        groups = []
+        for spec in args.cols:
+            names = [n for p in spec.split(",") if p.strip() for n in resolve(s, p)]
+            missing = [p for p in spec.split(",") if p.strip() and not resolve(s, p)]
+            if missing:
+                print(f"not found: {', '.join(missing)} (see --list)", file=sys.stderr)
+            if names:
+                groups.append(names)
+        if not groups:
+            sys.exit("nothing to plot")
+        figs = [("columns", fig_columns(plt, s, groups, t0, t1, hops_shown, f"{args.csv.name}{tag}"))]
+    else:
+        figs = overview(plt, s, hops_shown, t0, t1, tag)
+
+    if args.save:
+        args.save.mkdir(parents=True, exist_ok=True)
+        stem = args.csv.stem + (f"_hop{args.hop}" if args.hop is not None else "")
+        for name, fig in figs:
+            out = args.save / f"{stem}_{name}.png"
+            fig.savefig(out, dpi=130)
+            print(out)
+    else:
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()

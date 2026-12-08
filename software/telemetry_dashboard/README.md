@@ -153,3 +153,34 @@ Run it directly (`python3 udp_sender_example.py raspberrypi.local`) to stream a 
 The firmware prints at 50 Hz, about 8 values per tick (around 400 lines/s). The Pi handles this easily. The
 server sends updates to browsers in batches about 20 times a second, and dense plots are decimated
 to one min/max pair per pixel column.
+
+## Plotting a CSV offline (`plot_telemetry.py`)
+
+`plot_telemetry.py` plots a downloaded CSV with matplotlib on your own computer. It reads both formats:
+**Export CSV** (wide) and the **Record** files (long). It needs `pip install numpy matplotlib`.
+
+```bash
+python plot_telemetry.py telemetry.csv              # position, velocity, attitude and trajectory figures
+python plot_telemetry.py telemetry.csv --list       # columns, hops found, and the Vicon alignment used
+python plot_telemetry.py telemetry.csv --hop 3      # the same figures for one hop
+python plot_telemetry.py telemetry.csv -c PosU,PredU,ViconU -c Roll,ViconRoll -c "omega*"   # own subplots
+python plot_telemetry.py telemetry.csv --hop 3 --save plots                                  # PNGs instead of windows
+```
+
+Each `-c` adds one subplot, and comma-separated names in it are overlaid. Wildcards work. `--t0/--t1` set the time window
+(in seconds since the start of the file).
+
+Vicon is put in the estimator's frame (ENU, launch point as origin), and the result is added as extra columns:
+`ViconE/N/U`, `ViconVelE/N/U`, `Vicon-q-w..z` (segment -> ENU), `ViconRoll/Pitch/Yaw`, and the IMU vs Vicon
+attitude error `AttErr`, `AttErrRoll/Pitch/Yaw`. The alignment is done per hop (`--align hop`, default). The origin
+is the Vicon position at rest before the launch, the same rule the dashboard uses. The heading offset is chosen so the
+Vicon attitude has the IMU heading at that moment. It is estimated again after a firmware heading reset (Yaw jumps).
+Other options: `--align global [--align-at T]` (a single alignment), `--yaw-offset DEG` (fixed heading offset),
+`--att-align full` (also remove the small tilt difference at the alignment moment), and `--align none` (raw Vicon frame).
+The LQR error quaternion `qe-x..z` (vector part of `q_e = conj(q_ref) ⊗ q`) is converted to Euler angles as
+`QeRoll/QePitch/QeYaw`, with the same error computed from Vicon as `ViconQeRoll/Pitch/Yaw`. These get their own figure.
+They are blank while the controller is off, because the firmware then keeps printing the last value. The commanded
+attitude `q_ref ⊗ r` is in `RefRoll/RefPitch/RefYaw`, where r comes from the `lqr_ref` channel (`r-x..z`), or r = 0
+if that channel was not recorded. It gets a figure with the robot and Vicon attitude.
+Vicon timestamps are corrected by `ViconLatencyMs` by default, because frames can arrive at the Pi in bursts.
+Pass `--raw-vicon-time` to keep the arrival times.
