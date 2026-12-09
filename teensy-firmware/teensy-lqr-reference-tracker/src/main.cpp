@@ -428,20 +428,26 @@ bool     lqrHasLastRun    = false;
  * Keep |r| < 1. All zeros = hold level at the engagement heading.
  */
 void referenceAttitude(float t, float r[3]) {
-  // z-axis step test: 0 deg for 3 s, then -22.5 deg for 5 s, then +22.5 deg
-  // for 5 s. After 13 s the +22.5 deg reference is held.
+  // z-axis test, after holding 0 deg for Z_HOLD_ZERO_S:
+  //   Z_SINE_TEST = true : theta_z = A * sin(2*pi*(t - hold) / period)
+  //                        (starts at 0, so no jump at the end of the hold)
+  //   Z_SINE_TEST = false: -A for Z_STEP_DURATION_S, then +A (held)
+  constexpr bool  Z_SINE_TEST = true;
   constexpr float DEG = PI / 180.0f;
-  constexpr float Z_STEP_DEG = 60.0f;
+  constexpr float Z_AMPLITUDE_DEG = 60.0f;
   constexpr float Z_HOLD_ZERO_S = 3.0f;
   constexpr float Z_STEP_DURATION_S = 5.0f;
+  constexpr float Z_SINE_PERIOD_S = 2.0f;
 
   float thetaZ;
   if (t < Z_HOLD_ZERO_S) {
     thetaZ = 0.0f;
+  } else if (Z_SINE_TEST) {
+    thetaZ = Z_AMPLITUDE_DEG * DEG * sinf(2.0f * PI * (t - Z_HOLD_ZERO_S) / Z_SINE_PERIOD_S);
   } else if (t < Z_HOLD_ZERO_S + Z_STEP_DURATION_S) {
-    thetaZ = -Z_STEP_DEG * DEG;
+    thetaZ = -Z_AMPLITUDE_DEG * DEG;
   } else {
-    thetaZ = Z_STEP_DEG * DEG;
+    thetaZ = Z_AMPLITUDE_DEG * DEG;
   }
 
   r[0] = 0.0f;
