@@ -431,7 +431,7 @@ void referenceAttitude(float t, float r[3]) {
   // z-axis step test: 0 deg for 3 s, then -22.5 deg for 5 s, then +22.5 deg
   // for 5 s. After 13 s the +22.5 deg reference is held.
   constexpr float DEG = PI / 180.0f;
-  constexpr float Z_STEP_DEG = 22.5f;
+  constexpr float Z_STEP_DEG = 60.0f;
   constexpr float Z_HOLD_ZERO_S = 3.0f;
   constexpr float Z_STEP_DURATION_S = 5.0f;
 
