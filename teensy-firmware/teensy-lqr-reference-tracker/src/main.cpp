@@ -398,7 +398,7 @@ constexpr size_t ODRIVE_FOR_AXIS[3]   = { 1, 2, 0 };
 constexpr float  WHEEL_TORQUE_SIGN[3] = { -1.0f, 1.0f, -1.0f };
 
 // Per-axis enable {x, y, z}. Disabled axes get zero torque.
-constexpr bool   LQR_AXIS_ENABLED[3]  = { true, true, true };
+constexpr bool   LQR_AXIS_ENABLED[3]  = { false, false, true };
 
 // IMU data older than this disables torque output.
 constexpr uint32_t ATTITUDE_STALE_TIMEOUT_MS = 50;
@@ -428,10 +428,25 @@ bool     lqrHasLastRun    = false;
  * Keep |r| < 1. All zeros = hold level at the engagement heading.
  */
 void referenceAttitude(float t, float r[3]) {
-  (void)t;
+  // z-axis step test: 0 deg for 3 s, then -22.5 deg for 5 s, then +22.5 deg
+  // for 5 s. After 13 s the +22.5 deg reference is held.
+  constexpr float DEG = PI / 180.0f;
+  constexpr float Z_STEP_DEG = 22.5f;
+  constexpr float Z_HOLD_ZERO_S = 3.0f;
+  constexpr float Z_STEP_DURATION_S = 5.0f;
+
+  float thetaZ;
+  if (t < Z_HOLD_ZERO_S) {
+    thetaZ = 0.0f;
+  } else if (t < Z_HOLD_ZERO_S + Z_STEP_DURATION_S) {
+    thetaZ = -Z_STEP_DEG * DEG;
+  } else {
+    thetaZ = Z_STEP_DEG * DEG;
+  }
+
   r[0] = 0.0f;
   r[1] = 0.0f;
-  r[2] = 0.0f;
+  r[2] = sinf(0.5f * thetaZ);
 
   // Example: the Simulink validation trajectory
   // const float DEG = PI / 180.0f;
