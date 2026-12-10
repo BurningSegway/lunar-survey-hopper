@@ -535,6 +535,13 @@ def add_qe_columns(s: Series):
         else:
             qr = qnorm(qmul(q_c, qconj(Qe[ie])))
             ok = np.degrees(2 * np.arcsin(np.clip(np.hypot(qr[:, 1], qr[:, 2]), 0, 1))) < REF_LEVEL_TOL_DEG
+        # The firmware commands exactly zero torque while the controller is off, so with the torque
+        # logged, a held q_e can't pass for live while the robot happens to sit still.
+        tau = joint(s, "LQR-tau-x", "LQR-tau-y", "LQR-tau-z")
+        if tau is not None:
+            tt, tv = tau
+            k = np.clip(np.searchsorted(tt, common), 0, len(tt) - 1)
+            ok &= (tt[k] == common) & np.any(tv[k] != 0, axis=1)
         qr *= np.where(qr[:, :1] < 0, -1, 1)
         live = np.zeros(len(te), bool)
         live[ie[ok]] = True
@@ -583,6 +590,43 @@ def add_qe_columns(s: Series):
         e = q_to_euler_deg(qve)
         for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
             s[f"{name}{n}"] = (tv[ok], e[:, i])
+
+
+def add_body_rate_columns(s: Series):
+    """Body rates [deg/s]: BodyRateX/Y/Z from the gyro, QBodyRateX/Y/Z from the attitude quaternion.
+
+    Older firmware prints omega-x..z from the LQR state, which it only updates while the controller
+    runs: gyro samples outside control (torque exactly zero) that repeat the previous value exactly
+    are stale and hidden. A live gyro never repeats on all three axes, so firmware that always
+    prints the gyro keeps its full trace.
+    The quaternion rate, w = 2 vec(conj(q_k) (x) q_k+1) / dt, covers the whole recording; IMU
+    samples that repeat the previous attitude (frozen output) are skipped."""
+    w = joint(s, "omega-x", "omega-y", "omega-z")
+    if w is not None:
+        tw, wv = w
+        wv = np.degrees(wv)
+        tau = joint(s, "LQR-tau-x", "LQR-tau-y", "LQR-tau-z")
+        if tau is not None:
+            tt, tv = tau
+            k = np.clip(np.searchsorted(tt, tw), 0, len(tt) - 1)
+            off = ~((tt[k] == tw) & np.any(tv[k] != 0, axis=1))
+            held = np.concatenate([[True], np.all(np.diff(wv, axis=0) == 0, axis=1)])
+            wv[off & held] = np.nan
+        for i, a in enumerate("XYZ"):
+            s[f"BodyRate{a}"] = (tw, wv[:, i])
+    q = joint(s, "q-w", "q-x", "q-y", "q-z")
+    if q is not None and len(q[0]) > 2:
+        tq, Q = q[0], qnorm(q[1])
+        keep = np.concatenate([[True], np.any(np.diff(Q, axis=0) != 0, axis=1)])
+        tq, Q = tq[keep], Q[keep]
+        d = qmul(qconj(Q[:-1]), Q[1:])
+        d *= np.where(d[:, :1] < 0, -1, 1)
+        dt = np.diff(tq)
+        ok = dt > 0
+        rate = np.degrees(2 * d[ok, 1:] / dt[ok, None])
+        tm = 0.5 * (tq[:-1] + tq[1:])[ok]
+        for i, a in enumerate("XYZ"):
+            s[f"QBodyRate{a}"] = (tm, rate[:, i])
 
 
 def controlled_axes(s: Series) -> list[str]:
@@ -703,7 +747,7 @@ def fig_triplet(plt, s, rows, ylabel, t0, t1, hops, title):
             ax.axhline(h, color="0.4", lw=1, ls="--", label=opt.get("hline_label") if i == 0 else None)
         ax.set_ylabel(f"{axname} {opt.get('unit', ylabel)}")
     finish_axes(fig, axes, title, hops, t0, t1)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.45 / fig.get_figheight()))   # room for the title
     return fig
 
 
@@ -778,17 +822,27 @@ def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
     figs = []
     if want("tracking") and "RefRoll" in s:
         axes = axes or controlled_axes(s)
-        rows = []
-        for n in axes:
-            rows.append((n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")]))
-            rows.append((f"{n} error", [(f"TrackErr{n}", "est", "C0"), (f"ViconTrackErr{n}", "vicon", "C3")]))
-            tau = f"LQR-tau-{'xyz'[['Roll', 'Pitch', 'Yaw'].index(n)]}"
-            if tau in s:
-                rows.append((f"{n} torque", [(tau, "est", "C2")],
+        tr = s["RefYaw"][0]
+        for n in axes:                          # one figure per axis
+            a = "xyz"[rpy.index(n)]
+            rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")]),
+                    (f"{n} error", [(f"TrackErr{n}", "est", "C0"), (f"ViconTrackErr{n}", "vicon", "C3")])]
+            A = a.upper()
+            if f"BodyRate{A}" in s or f"QBodyRate{A}" in s:   # gyro (control only) + from attitude
+                rows.append((f"body rate {a}", [(f"QBodyRate{A}", "pred", "C1"), (f"BodyRate{A}", "est", "C0")],
+                             {"unit": "[deg/s]"}))
+            if f"LQR-tau-{a}" in s:
+                rows.append((f"{n} torque", [(f"LQR-tau-{a}", "est", "C2")],
                              {"unit": "[Nm]", "hlines": [TAU_MAX_NM, -TAU_MAX_NM],
                               "hline_label": f"limit ±{TAU_MAX_NM:g} Nm"}))
-        figs.append(("tracking", fig_triplet(plt, s, rows, "[deg]", t0, t1, [],   # no hop shading
-                                             f"Reference tracking: attitude vs q_ref*r, error = conj(q_ref*r) q{tag}")))
+            fig = fig_triplet(plt, s, rows, "[deg]", t0, t1, [],   # no hop shading
+                              f"Reference tracking, {n.lower()}: attitude vs q_ref*r, error = conj(q_ref*r) q{tag}")
+            if len(tr) and (t0 < tr[0] or t1 > tr[-1]):    # window wider than the control span: mark it
+                for i, ax in enumerate(fig.axes):
+                    ax.axvspan(tr[0], tr[-1], color="C2", alpha=0.08, lw=0,
+                               label="control active" if i == 0 else None)
+                fig.axes[0].legend(loc="upper left", fontsize=8, ncol=4, framealpha=0.7)
+            figs.append((f"tracking_{n.lower()}", fig))
     if want("position") and "PosE" in s:
         rows = [(n, [(f"Pos{n}", "est", "C0"), (f"Pred{n}", "pred", "C1"), (f"Vicon{n}", "vicon", "C3")]) for n in "ENU"]
         figs.append(("position", fig_triplet(plt, s, rows, "[m]", t0, t1, hops, f"Position, ENU from launch{tag}")))
@@ -832,6 +886,8 @@ def main(argv=None):
                          "reference start, and the plots end where the reference ends")
     ap.add_argument("--tau-max", type=float, default=0.49, metavar="NM",
                     help="torque limit drawn on the torque plots (firmware TAU_MAX_NM, default 0.49)")
+    ap.add_argument("--pad", type=float, default=0.0, metavar="S",
+                    help="with the reference window: also show S seconds before and after it")
     ap.add_argument("--tick", type=float, metavar="S",
                     help="time axis tick spacing [s] (default 1 s, coarser for windows over 60 s)")
     ap.add_argument("--align", choices=["hop", "global", "none"], default="hop",
@@ -862,6 +918,7 @@ def main(argv=None):
         aligns = build_alignments(s, hops, args)
         add_vicon_columns(s, aligns, args.vel_window)
     add_qe_columns(s)
+    add_body_rate_columns(s)
 
     # Time axis: t = 0 where the reference starts (controller engaged), unless --file-time
     ref_span = None
@@ -906,7 +963,7 @@ def main(argv=None):
         tag = f" - hop {h.index}"
         hops_shown = [h]
     elif ref_span is not None:
-        t0, t1 = ref_span          # from the reference start to its end
+        t0, t1 = ref_span[0] - args.pad, ref_span[1] + args.pad   # reference start to end (+ --pad)
         tag, hops_shown = "", hops
     else:
         t_all = np.concatenate([t for t, _ in s.values()])

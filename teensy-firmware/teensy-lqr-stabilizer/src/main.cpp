@@ -24,6 +24,7 @@ enum TelemetryChannelId : size_t {
   TLM_QUAT,
   TLM_QUAT_REF,
   TLM_ACCEL,
+  TLM_GYRO,
   TLM_BUS_VOLTAGE,
   TLM_WHEELS,
   TLM_BURN,
@@ -41,6 +42,7 @@ TelemetryChannel telemetryChannels[] = {
   { "quat",         "q-w q-x q-y q-z",                                          false },
   { "quat_ref",     "qref-w qref-x qref-y qref-z",                              false },
   { "accel",       "AccelX AccelY AccelZ",                                     false },
+  { "gyro",         "GyroX GyroY GyroZ",                                        true  },
   { "bus_voltage",  "BusVoltage",                                               false },
   { "wheels",       "odrv0-pos odrv0-vel odrv1-pos odrv1-vel odrv2-pos odrv2-vel", false },
   { "burn",         "AccLinE AccLinN AccLinU VelE VelN VelU PosE PosN PosU",    false },
@@ -345,7 +347,7 @@ constexpr size_t ODRIVE_FOR_AXIS[3]   = { 1, 2, 0 };
 constexpr float  WHEEL_TORQUE_SIGN[3] = { -1.0f, 1.0f, -1.0f };
 
 // Per-axis enable {x, y, z}. Disabled axes get zero torque.
-constexpr bool   LQR_AXIS_ENABLED[3]  = { false, false, true };
+constexpr bool   LQR_AXIS_ENABLED[3]  = { true, true, true };
 
 // IMU data older than this disables torque output.
 constexpr uint32_t ATTITUDE_STALE_TIMEOUT_MS = 50;
@@ -957,6 +959,11 @@ void loop() {
       Telemetry::value(Serial, "AccelX", acceleration[0], 2);
       Telemetry::value(Serial, "AccelY", acceleration[1], 2);
       Telemetry::value(Serial, "AccelZ", acceleration[2], 2);
+    }
+    if (telemetry.on(TLM_GYRO)) {  // body angular rates [rad/s], straight from the IMU (independent of LQR)
+      Telemetry::value(Serial, "GyroX", gyro_rad_s[0]);
+      Telemetry::value(Serial, "GyroY", gyro_rad_s[1]);
+      Telemetry::value(Serial, "GyroZ", gyro_rad_s[2]);
     }
     if (telemetry.on(TLM_BUS_VOLTAGE) && busVoltageIsFresh) {
       Telemetry::value(Serial, "BusVoltage", odrv0_user_data.last_bus_voltage_current.Bus_Voltage, 2);

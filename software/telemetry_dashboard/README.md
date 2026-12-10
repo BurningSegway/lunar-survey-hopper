@@ -182,13 +182,17 @@ The LQR error quaternion `qe-x..z` (vector part of `q_e = conj(q_ref) ⊗ q`) is
 They are blank while the controller is off, because the firmware then keeps printing the last value. The commanded
 attitude `q_ref ⊗ r` is in `RefRoll/RefPitch/RefYaw`, where r comes from the `lqr_ref` channel (`r-x..z`), or r = 0
 if that channel was not recorded. It gets a figure with the robot and Vicon attitude.
-For reference-tracking tests, `--figs tracking` draws only the tracking figure. For each controlled axis it shows the
-attitude with the reference `q_ref ⊗ r` (and Vicon, if recorded), plus the tracking error `conj(q_ref ⊗ r) ⊗ q`
-(columns `TrackErrRoll/Pitch/Yaw`), and the LQR torque `LQR-tau-*` with the ±`--tau-max` limit (default 0.49 Nm). The axes are the ones with a non-zero `r` or LQR torque, or set them with
+For reference-tracking tests, `--figs tracking` draws only the tracking figures, one per controlled axis
+(`<csv>_tracking_roll.png` etc. with `--save`). Each shows the attitude with the reference `q_ref ⊗ r` (and Vicon,
+if recorded), the tracking error `conj(q_ref ⊗ r) ⊗ q` (columns `TrackErrRoll/Pitch/Yaw`), the body rate in deg/s,
+and the LQR torque `LQR-tau-*` with the ±`--tau-max` limit (default 0.49 Nm). The body rate is shown twice:
+`BodyRateX/Y/Z` is the gyro `omega-*`; firmware that only updates it while the controller runs leaves stale,
+repeated values outside control, and those are hidden; `QBodyRateX/Y/Z` (dotted) is computed from the attitude quaternion and covers the whole window. The axes are the ones with a non-zero `r` or LQR torque, or set them with
 `--axes yaw`. `--figs` takes any of `tracking,position,velocity,attitude,reference,qe,trajectory`.
 When the file has a reference, t = 0 is where the reference starts (controller engaged) and the plots end where it
 ends. `--file-time` switches back to time since the start of the file. Time ticks are 1 s apart, or coarser for windows
-over 60 s; `--tick S` sets the spacing.
+over 60 s; `--tick S` sets the spacing. `--pad S` also shows S seconds before and after the reference window (e.g. `--pad 10`), with the
+control-active span shaded in the tracking figure.
 If the Pi's clock jumps by days during a recording, the gap is closed and a warning is printed.
 Vicon timestamps are corrected by `ViconLatencyMs` by default, because frames can arrive at the Pi in bursts.
 Pass `--raw-vicon-time` to keep the arrival times.
