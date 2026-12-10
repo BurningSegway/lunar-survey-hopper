@@ -429,10 +429,12 @@ bool     lqrHasLastRun    = false;
  */
 void referenceAttitude(float t, float r[3]) {
   // z-axis test, after holding 0 deg for Z_HOLD_ZERO_S:
-  //   Z_SINE_TEST = true : theta_z = A * sin(2*pi*(t - hold) / period)
-  //                        (starts at 0, so no jump at the end of the hold)
-  //   Z_SINE_TEST = false: -A for Z_STEP_DURATION_S, then +A (held)
-  constexpr bool  Z_SINE_TEST = true;
+  //   SQUARE: -A for Z_STEP_DURATION_S, +A for Z_STEP_DURATION_S, repeated
+  //           until control is turned off
+  //   SINE  : theta_z = A * sin(2*pi*(t - hold) / period)
+  //           (starts at 0, so no jump at the end of the hold)
+  enum class ZTest { SQUARE, SINE };
+  constexpr ZTest Z_TEST = ZTest::SQUARE;
   constexpr float DEG = PI / 180.0f;
   constexpr float Z_AMPLITUDE_DEG = 60.0f;
   constexpr float Z_HOLD_ZERO_S = 3.0f;
@@ -442,12 +444,12 @@ void referenceAttitude(float t, float r[3]) {
   float thetaZ;
   if (t < Z_HOLD_ZERO_S) {
     thetaZ = 0.0f;
-  } else if (Z_SINE_TEST) {
+  } else if (Z_TEST == ZTest::SINE) {
     thetaZ = Z_AMPLITUDE_DEG * DEG * sinf(2.0f * PI * (t - Z_HOLD_ZERO_S) / Z_SINE_PERIOD_S);
-  } else if (t < Z_HOLD_ZERO_S + Z_STEP_DURATION_S) {
-    thetaZ = -Z_AMPLITUDE_DEG * DEG;
   } else {
-    thetaZ = Z_AMPLITUDE_DEG * DEG;
+    // Position within one -A / +A cycle (length 2 * step duration)
+    const float tCycle = fmodf(t - Z_HOLD_ZERO_S, 2.0f * Z_STEP_DURATION_S);
+    thetaZ = (tCycle < Z_STEP_DURATION_S) ? -Z_AMPLITUDE_DEG * DEG : Z_AMPLITUDE_DEG * DEG;
   }
 
   r[0] = 0.0f;

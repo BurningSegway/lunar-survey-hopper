@@ -46,6 +46,8 @@ The script rebuilds the scalar part, recovers q_ref = q (x) conj(q_e), and adds:
   QeRoll, QePitch, QeYaw          q_e as Z-Y-X Euler angles [deg] (attitude relative to the reference);
                                   blank while the controller is off (the firmware then repeats the last q_e;
                                   detected because q (x) conj(q_e) is then no longer the level q_ref)
+  TrackErrRoll/Pitch/Yaw          tracking error conj(q_ref (x) r) (x) q [deg]; ViconTrackErr* the same from Vicon
+                                  (q_ref from the qref-w..z columns when the firmware prints them)
   RefRoll, RefPitch, RefYaw       the commanded attitude q_ref (x) r as Euler angles [deg], r from the
                                   r-x..z columns (lqr_ref channel) if recorded, else r = 0 (q_ref itself)
   ViconQeRoll/Pitch/Yaw           the same error with the aligned Vicon attitude in place of the IMU's
@@ -59,6 +61,8 @@ Examples
   python plot_telemetry.py telemetry.csv -c "Vicon*" --t0 300 --t1 320
   python plot_telemetry.py telemetry.csv --align global --yaw-offset 30 --align-at 290
   python plot_telemetry.py telemetry.csv --hop 1 --save plots   # write PNGs instead of opening windows
+  python plot_telemetry.py test.csv --figs tracking            # attitude vs reference + tracking error only
+  python plot_telemetry.py test.csv --figs tracking --axes yaw
 
 Needs numpy and matplotlib:  pip install numpy matplotlib
 """
@@ -91,8 +95,39 @@ def load_csv(path: Path) -> tuple[Series, float]:
             raw = _load_wide(header, reader)
     if not raw:
         sys.exit(f"{path}: no numeric data")
+    raw = close_clock_jumps(raw)
     t0 = min(t[0] for t, _ in raw.values())
     return {n: (t - t0, v) for n, (t, v) in raw.items()}, t0
+
+
+CLOCK_JUMP_S = 3600.0
+
+
+def close_clock_jumps(raw: Series) -> Series:
+    """The Pi has no RTC: if its clock is set (NTP) during a recording, the timestamps jump by days.
+    Close every gap longer than CLOCK_JUMP_S to one median sample interval."""
+    times = np.unique(np.concatenate([t for t, _ in raw.values()]))
+    if len(times) < 2:
+        return raw
+    gaps = np.diff(times)
+    big = np.flatnonzero(gaps > CLOCK_JUMP_S)
+    if not len(big):
+        return raw
+    dt = float(np.median(gaps[gaps <= CLOCK_JUMP_S])) if (gaps <= CLOCK_JUMP_S).any() else 0.02
+    # shift everything before each jump forward by (gap - dt)
+    edges = times[big + 1]
+    shifts = gaps[big] - dt
+    for e, sh in zip(edges, shifts):
+        print(f"clock jump of {sh / 86400:.1f} days in the timestamps (Pi clock set during the recording?): "
+              f"closed it to {dt * 1000:.0f} ms", file=sys.stderr)
+
+    def fix(t):
+        add = np.zeros_like(t)
+        for e, sh in zip(edges, shifts):
+            add[t < e] += sh
+        return t + add
+
+    return {n: (fix(t), v) for n, (t, v) in raw.items()}
 
 
 def _load_wide(header, reader) -> Series:
@@ -476,21 +511,34 @@ def add_qe_columns(s: Series):
     Qe = qnorm(np.hstack([w, v]))
 
     # The firmware only updates q_e while the controller runs (controlActive) and otherwise keeps
-    # printing the last value. q_ref is always level (yaw only, captureReferenceAttitude()), so
-    # q_ref = q (x) conj(q_e) is level for a live sample and tilted for a held q_e: that tells them apart.
+    # printing the last value. A sample is live when q = q_ref (x) q_e holds:
+    #  * newer firmware prints q_ref (qref-w..z): check that directly;
+    #  * otherwise rebuild q_ref = q (x) conj(q_e). q_ref is always level (yaw only,
+    #    captureReferenceAttitude()), so it is level for a live sample and tilted for a held q_e.
     imu = joint(s, "q-w", "q-x", "q-y", "q-z")
     live = np.ones(len(te), bool)
-    t = qref = None
+    t = qref = q_at = None
     if imu is not None:
         ti, qi = imu
-        common = np.intersect1d(te, ti)    # printed in the same telemetry line
+        logged = joint(s, "qref-w", "qref-x", "qref-y", "qref-z")
+        if logged is not None:
+            tr, qr_log = logged
+            common = np.intersect1d(np.intersect1d(te, ti), tr)
+            qr = qnorm(qr_log[np.searchsorted(tr, common)])
+        else:
+            common = np.intersect1d(te, ti)    # printed in the same telemetry line
         ie, ii = np.searchsorted(te, common), np.searchsorted(ti, common)
-        qr = qnorm(qmul(qnorm(qi[ii]), qconj(Qe[ie])))
+        q_c = qnorm(qi[ii])
+        if logged is not None:
+            d = np.abs(np.sum(qmul(qr, Qe[ie]) * q_c, axis=1))
+            ok = np.degrees(2 * np.arccos(np.clip(d, -1, 1))) < REF_LEVEL_TOL_DEG
+        else:
+            qr = qnorm(qmul(q_c, qconj(Qe[ie])))
+            ok = np.degrees(2 * np.arcsin(np.clip(np.hypot(qr[:, 1], qr[:, 2]), 0, 1))) < REF_LEVEL_TOL_DEG
         qr *= np.where(qr[:, :1] < 0, -1, 1)
-        level = np.degrees(2 * np.arcsin(np.clip(np.hypot(qr[:, 1], qr[:, 2]), 0, 1))) < REF_LEVEL_TOL_DEG
         live = np.zeros(len(te), bool)
-        live[ie[level]] = True
-        t, qref = common[level], qr[level]
+        live[ie[ok]] = True
+        t, qref, q_at = common[ok], qr[ok], q_c[ok]
 
     e = q_to_euler_deg(Qe)
     e[~live] = np.nan
@@ -498,7 +546,7 @@ def add_qe_columns(s: Series):
         s[f"Qe{n}"] = (te, e[:, i])
     if t is None or not len(t):
         return
-    # Commanded attitude: q_ref (x) r, with r = [r-x, r-y, r-z] the reference for q_e (lqr_ref
+    # Commanded attitude: q_cmd = q_ref (x) r, with r = [r-x, r-y, r-z] the reference for q_e (lqr_ref
     # channel, reference-tracker firmware). Without those columns r = 0, i.e. q_ref itself.
     qcmd = qref
     rr = joint(s, "r-x", "r-y", "r-z")
@@ -511,6 +559,12 @@ def add_qe_columns(s: Series):
     e = q_to_euler_deg(qcmd)
     for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
         s[f"Ref{n}"] = (t, e[:, i])
+    # Tracking error: attitude relative to the commanded one, conj(q_cmd) (x) q (body axes)
+    err = qmul(qconj(qcmd), q_at)
+    err *= np.where(err[:, :1] < 0, -1, 1)
+    e = q_to_euler_deg(err)
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[f"TrackErr{n}"] = (t, e[:, i])
 
     vic = joint(s, "Vicon-q-w", "Vicon-q-x", "Vicon-q-y", "Vicon-q-z")
     if vic is None:
@@ -523,11 +577,22 @@ def add_qe_columns(s: Series):
     ok = (tv >= t[0]) & (tv - t[k] < 0.05) & ~jump
     if not ok.any():
         return
-    qve = qmul(qconj(qref[k[ok]]), qv[ok])
-    qve *= np.where(qve[:, :1] < 0, -1, 1)
-    e = q_to_euler_deg(qve)
-    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
-        s[f"ViconQe{n}"] = (tv[ok], e[:, i])
+    for name, base in (("ViconQe", qref), ("ViconTrackErr", qcmd)):
+        qve = qmul(qconj(base[k[ok]]), qv[ok])
+        qve *= np.where(qve[:, :1] < 0, -1, 1)
+        e = q_to_euler_deg(qve)
+        for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+            s[f"{name}{n}"] = (tv[ok], e[:, i])
+
+
+def controlled_axes(s: Series) -> list[str]:
+    """Axes the controller acted on: non-zero reference r or torque. All three if that cannot be told."""
+    axes = []
+    for ax, (r, tau) in zip(["Roll", "Pitch", "Yaw"], [("r-x", "LQR-tau-x"), ("r-y", "LQR-tau-y"), ("r-z", "LQR-tau-z")]):
+        vals = [s[n][1] for n in (r, tau) if n in s]
+        if not vals or any(np.nanmax(np.abs(v)) > 0 for v in vals):
+            axes.append(ax)
+    return axes or ["Roll", "Pitch", "Yaw"]
 
 
 def resolve(s: Series, pattern: str) -> list[str]:
@@ -603,7 +668,9 @@ def fig_columns(plt, s, groups, t0, t1, hops, title):
 
 def fig_triplet(plt, s, rows, ylabel, t0, t1, hops, title):
     """rows: list of (axis name, [(column, style, colour)])"""
-    fig, axes = plt.subplots(len(rows), 1, sharex=True, figsize=(12, 7.5))
+    fig, axes = plt.subplots(len(rows), 1, sharex=True, squeeze=False,
+                             figsize=(12, 7.5 if len(rows) == 3 else 1.2 + 2.3 * len(rows)))
+    axes = axes[:, 0]
     for ax, (axname, cols) in zip(axes, rows):
         for n, style, color in cols:
             plot_line(ax, s, n, t0, t1, color=color, **STYLE[style])
@@ -674,29 +741,45 @@ def _equal_3d(ax):
     ax.set_zlim3d(max(lims[2, 0], c[2] - r), max(lims[2, 0], c[2] - r) + 2 * r)
 
 
-def overview(plt, s, hops, t0, t1, tag):
+FIGURES = ["tracking", "position", "velocity", "attitude", "reference", "qe", "trajectory"]
+
+
+def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
+    """The standard figures; which: names from FIGURES to draw (None = all that have data)."""
+    want = (lambda n: True) if not which else (lambda n: n in which)
+    rpy = ["Roll", "Pitch", "Yaw"]
     figs = []
-    rows = [(n, [(f"Pos{n}", "est", "C0"), (f"Pred{n}", "pred", "C1"), (f"Vicon{n}", "vicon", "C3")]) for n in "ENU"]
-    figs.append(("position", fig_triplet(plt, s, rows, "[m]", t0, t1, hops, f"Position, ENU from launch{tag}")))
-    rows = [(n, [(f"Vel{n}", "est", "C0"), (f"ViconVel{n}", "vicon", "C3")]) for n in "ENU"]
-    figs.append(("velocity", fig_triplet(plt, s, rows, "[m/s]", t0, t1, hops, f"Velocity{tag}")))
-    rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"AttErr{n}", "pred", "C2")])
-            for n in ["Roll", "Pitch", "Yaw"]]
-    figs.append(("attitude", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
-                                         f"Attitude (Z-Y-X Euler, body -> ENU){tag}")))
-    if "RefRoll" in s:
+    if want("tracking") and "RefRoll" in s:
+        axes = axes or controlled_axes(s)
+        rows = []
+        for n in axes:
+            rows.append((n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")]))
+            rows.append((f"{n} error", [(f"TrackErr{n}", "est", "C0"), (f"ViconTrackErr{n}", "vicon", "C3")]))
+        figs.append(("tracking", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
+                                             f"Reference tracking: attitude vs q_ref*r, error = conj(q_ref*r) q{tag}")))
+    if want("position") and "PosE" in s:
+        rows = [(n, [(f"Pos{n}", "est", "C0"), (f"Pred{n}", "pred", "C1"), (f"Vicon{n}", "vicon", "C3")]) for n in "ENU"]
+        figs.append(("position", fig_triplet(plt, s, rows, "[m]", t0, t1, hops, f"Position, ENU from launch{tag}")))
+    if want("velocity") and "VelE" in s:
+        rows = [(n, [(f"Vel{n}", "est", "C0"), (f"ViconVel{n}", "vicon", "C3")]) for n in "ENU"]
+        figs.append(("velocity", fig_triplet(plt, s, rows, "[m/s]", t0, t1, hops, f"Velocity{tag}")))
+    if want("attitude") and "Roll" in s:
+        rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"AttErr{n}", "pred", "C2")]) for n in rpy]
+        figs.append(("attitude", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
+                                             f"Attitude (Z-Y-X Euler, body -> ENU){tag}")))
+    if want("reference") and "RefRoll" in s:
         r = "r-x..z" if "r-x" in s else "r = 0 (r-x..z not recorded)"
-        rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")])
-                for n in ["Roll", "Pitch", "Yaw"]]
+        rows = [(n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")]) for n in rpy]
         figs.append(("reference", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
                                               f"Attitude vs reference q_ref*r, {r}; reference shown while the controller runs{tag}")))
-    if "QeRoll" in s:
-        rows = [(n, [(f"Qe{n}", "est", "C0"), (f"ViconQe{n}", "vicon", "C3")]) for n in ["Roll", "Pitch", "Yaw"]]
+    if want("qe") and "QeRoll" in s:
+        rows = [(n, [(f"Qe{n}", "est", "C0"), (f"ViconQe{n}", "vicon", "C3")]) for n in rpy]
         figs.append(("qe", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
                                        f"Error to the reference attitude, q_e = conj(q_ref) q (Z-Y-X Euler){tag}")))
-    f = fig_trajectory(plt, s, hops, t0, t1, f"Trajectories{tag}")
-    if f is not None:
-        figs.append(("trajectory", f))
+    if want("trajectory"):
+        f = fig_trajectory(plt, s, hops, t0, t1, f"Trajectories{tag}")
+        if f is not None:
+            figs.append(("trajectory", f))
     return figs
 
 
@@ -724,6 +807,10 @@ def main(argv=None):
                     help="Vicon velocity: fit a line over this many seconds around each frame (default 0.05)")
     ap.add_argument("--raw-vicon-time", action="store_true",
                     help="keep the Pi arrival times of the Vicon frames (default: subtract ViconLatencyMs)")
+    ap.add_argument("--figs", metavar="A,B,...",
+                    help=f"which standard figures to draw, from: {', '.join(FIGURES)} (default: all that have data)")
+    ap.add_argument("--axes", metavar="A,B,...",
+                    help="axes in the tracking figure: roll,pitch,yaw (default: the ones the controller acted on)")
     ap.add_argument("--save", type=Path, metavar="DIR", help="save PNGs to DIR instead of showing windows")
     args = ap.parse_args(argv)
 
@@ -742,7 +829,10 @@ def main(argv=None):
         print(f"{'column':24s} {'samples':>8s} {'from':>9s} {'to':>9s} {'min':>10s} {'max':>10s}")
         for n in sorted(s, key=str.lower):
             t, v = s[n]
-            print(f"{n:24s} {len(t):8d} {t[0]:9.2f} {t[-1]:9.2f} {np.nanmin(v):10.4g} {np.nanmax(v):10.4g}")
+            if np.isnan(v).all():
+                print(f"{n:24s} {len(t):8d} {t[0]:9.2f} {t[-1]:9.2f} {'-':>10s} {'-':>10s}")
+            else:
+                print(f"{n:24s} {len(t):8d} {t[0]:9.2f} {t[-1]:9.2f} {np.nanmin(v):10.4g} {np.nanmax(v):10.4g}")
         print("\nhops:" if hops else "\nno hops found (needs PosE/N/U and Airborne)")
         for h in hops:
             print(f"  {h.index}: launch {h.t_launch:8.2f} s  cutoff {h.t_cutoff:8.2f} s  flight {h.flight_time:.3f} s")
@@ -786,7 +876,19 @@ def main(argv=None):
             sys.exit("nothing to plot")
         figs = [("columns", fig_columns(plt, s, groups, t0, t1, hops_shown, f"{args.csv.name}{tag}"))]
     else:
-        figs = overview(plt, s, hops_shown, t0, t1, tag)
+        which = [f.strip() for f in args.figs.split(",")] if args.figs else None
+        bad = [f for f in which or [] if f not in FIGURES]
+        if bad:
+            sys.exit(f"unknown figure(s): {', '.join(bad)}; choose from {', '.join(FIGURES)}")
+        axes = [a.strip().capitalize() for a in args.axes.split(",")] if args.axes else None
+        if axes and any(a not in ("Roll", "Pitch", "Yaw") for a in axes):
+            sys.exit("--axes takes roll, pitch and/or yaw")
+        figs = overview(plt, s, hops_shown, t0, t1, tag, which, axes)
+        if not figs:
+            hint = ""
+            if which and "tracking" in which and "qe-x" in s and "RefRoll" not in s:
+                hint = ": the controller never ran in this recording (qe-x..z hold one value, so there is no reference)"
+            sys.exit(f"none of the requested figures has data{hint} (see --list)")
 
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
