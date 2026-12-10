@@ -184,8 +184,11 @@ attitude `q_ref ⊗ r` is in `RefRoll/RefPitch/RefYaw`, where r comes from the `
 if that channel was not recorded. It gets a figure with the robot and Vicon attitude.
 For reference-tracking tests, `--figs tracking` draws only the tracking figure. For each controlled axis it shows the
 attitude with the reference `q_ref ⊗ r` (and Vicon, if recorded), plus the tracking error `conj(q_ref ⊗ r) ⊗ q`
-(columns `TrackErrRoll/Pitch/Yaw`). The axes are the ones with a non-zero `r` or LQR torque, or set them with
+(columns `TrackErrRoll/Pitch/Yaw`), and the LQR torque `LQR-tau-*` with the ±`--tau-max` limit (default 0.49 Nm). The axes are the ones with a non-zero `r` or LQR torque, or set them with
 `--axes yaw`. `--figs` takes any of `tracking,position,velocity,attitude,reference,qe,trajectory`.
+When the file has a reference, t = 0 is where the reference starts (controller engaged) and the plots end where it
+ends. `--file-time` switches back to time since the start of the file. Time ticks are 1 s apart, or coarser for windows
+over 60 s; `--tick S` sets the spacing.
 If the Pi's clock jumps by days during a recording, the gap is closed and a warning is printed.
 Vicon timestamps are corrected by `ViconLatencyMs` by default, because frames can arrive at the Pi in bursts.
 Pass `--raw-vicon-time` to keep the arrival times.

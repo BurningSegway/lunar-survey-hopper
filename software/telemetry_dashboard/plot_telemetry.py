@@ -642,6 +642,27 @@ def mark_hops(ax, hops, t0, t1):
             ax.axvspan(h.t_cutoff, min(h.t_end, t1), color="C7", alpha=0.08, lw=0)
 
 
+TICK_S = None   # set from --tick
+TAU_MAX_NM = 0.49   # torque limit in the firmware (TAU_MAX_NM), set from --tau-max
+
+
+def set_time_ticks(ax, t0, t1):
+    """1 s ticks on the time axis; for long windows a coarser 'nice' step with at most ~60 ticks."""
+    from matplotlib.ticker import MultipleLocator
+    step = TICK_S or 1.0
+    if TICK_S is None and t1 - t0 > 60:
+        step = niceish_step((t1 - t0) / 60)
+    ax.xaxis.set_major_locator(MultipleLocator(step))
+    n = (t1 - t0) / step
+    if n > 30:
+        ax.tick_params(axis="x", labelsize=7)
+
+
+def niceish_step(raw):
+    mag = 10 ** np.floor(np.log10(raw))
+    return next(m * mag for m in (1, 2, 5, 10) if m * mag >= raw)
+
+
 def finish_axes(fig, axes, title, hops, t0, t1):
     for ax in axes:
         mark_hops(ax, hops, t0, t1)
@@ -650,6 +671,7 @@ def finish_axes(fig, axes, title, hops, t0, t1):
             ax.legend(loc="upper left", fontsize=8, ncol=3, framealpha=0.7)
     axes[-1].set_xlabel("time [s]")
     axes[-1].set_xlim(t0, t1)
+    set_time_ticks(axes[-1], t0, t1)
     fig.suptitle(title)
     fig.align_ylabels(axes)
 
@@ -667,14 +689,19 @@ def fig_columns(plt, s, groups, t0, t1, hops, title):
 
 
 def fig_triplet(plt, s, rows, ylabel, t0, t1, hops, title):
-    """rows: list of (axis name, [(column, style, colour)])"""
+    """rows: list of (axis name, [(column, style, colour)][, options]); options may hold
+    'unit' (replaces ylabel for that row) and 'hlines' (values drawn as dashed limit lines)."""
     fig, axes = plt.subplots(len(rows), 1, sharex=True, squeeze=False,
                              figsize=(12, 7.5 if len(rows) == 3 else 1.2 + 2.3 * len(rows)))
     axes = axes[:, 0]
-    for ax, (axname, cols) in zip(axes, rows):
+    for ax, row in zip(axes, rows):
+        axname, cols = row[0], row[1]
+        opt = row[2] if len(row) > 2 else {}
         for n, style, color in cols:
             plot_line(ax, s, n, t0, t1, color=color, **STYLE[style])
-        ax.set_ylabel(f"{axname} {ylabel}")
+        for i, h in enumerate(opt.get("hlines", [])):
+            ax.axhline(h, color="0.4", lw=1, ls="--", label=opt.get("hline_label") if i == 0 else None)
+        ax.set_ylabel(f"{axname} {opt.get('unit', ylabel)}")
     finish_axes(fig, axes, title, hops, t0, t1)
     fig.tight_layout()
     return fig
@@ -755,7 +782,12 @@ def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
         for n in axes:
             rows.append((n, [(n, "est", "C0"), (f"Vicon{n}", "vicon", "C3"), (f"Ref{n}", "ref", "k")]))
             rows.append((f"{n} error", [(f"TrackErr{n}", "est", "C0"), (f"ViconTrackErr{n}", "vicon", "C3")]))
-        figs.append(("tracking", fig_triplet(plt, s, rows, "[deg]", t0, t1, hops,
+            tau = f"LQR-tau-{'xyz'[['Roll', 'Pitch', 'Yaw'].index(n)]}"
+            if tau in s:
+                rows.append((f"{n} torque", [(tau, "est", "C2")],
+                             {"unit": "[Nm]", "hlines": [TAU_MAX_NM, -TAU_MAX_NM],
+                              "hline_label": f"limit ±{TAU_MAX_NM:g} Nm"}))
+        figs.append(("tracking", fig_triplet(plt, s, rows, "[deg]", t0, t1, [],   # no hop shading
                                              f"Reference tracking: attitude vs q_ref*r, error = conj(q_ref*r) q{tag}")))
     if want("position") and "PosE" in s:
         rows = [(n, [(f"Pos{n}", "est", "C0"), (f"Pred{n}", "pred", "C1"), (f"Vicon{n}", "vicon", "C3")]) for n in "ENU"]
@@ -795,6 +827,13 @@ def main(argv=None):
     ap.add_argument("--hop", type=int, help="only show hop N (1-based, see --list)")
     ap.add_argument("--t0", type=float, help="start time [s since file start]")
     ap.add_argument("--t1", type=float, help="end time [s since file start]")
+    ap.add_argument("--file-time", action="store_true",
+                    help="time from the start of the file; default when the file has a reference: t = 0 at the "
+                         "reference start, and the plots end where the reference ends")
+    ap.add_argument("--tau-max", type=float, default=0.49, metavar="NM",
+                    help="torque limit drawn on the torque plots (firmware TAU_MAX_NM, default 0.49)")
+    ap.add_argument("--tick", type=float, metavar="S",
+                    help="time axis tick spacing [s] (default 1 s, coarser for windows over 60 s)")
     ap.add_argument("--align", choices=["hop", "global", "none"], default="hop",
                     help="Vicon -> ENU alignment: per hop at launch (default), once, or raw Vicon frame")
     ap.add_argument("--yaw-offset", type=float, metavar="DEG",
@@ -824,6 +863,21 @@ def main(argv=None):
         add_vicon_columns(s, aligns, args.vel_window)
     add_qe_columns(s)
 
+    # Time axis: t = 0 where the reference starts (controller engaged), unless --file-time
+    ref_span = None
+    if not args.file_time and "RefYaw" in s and len(s["RefYaw"][0]):
+        tr = s["RefYaw"][0]
+        shift = tr[0]
+        s = {n: (t - shift, v) for n, (t, v) in s.items()}
+        for h in hops:
+            h.t_launch -= shift
+            h.t_cutoff -= shift
+        for a in aligns:
+            a.t_start -= shift
+        ref_span = (0.0, tr[-1] - shift)
+        print(f"t = 0 at the reference start ({shift:.2f} s into the file); --file-time to use file time",
+              file=sys.stderr)
+
     if args.list:
         print(f"{args.csv}  (t = 0 at unix time {t_first:.3f})\n")
         print(f"{'column':24s} {'samples':>8s} {'from':>9s} {'to':>9s} {'min':>10s} {'max':>10s}")
@@ -851,6 +905,9 @@ def main(argv=None):
         t0, t1 = h.t_launch - 1.0, h.t_end + 1.5
         tag = f" - hop {h.index}"
         hops_shown = [h]
+    elif ref_span is not None:
+        t0, t1 = ref_span          # from the reference start to its end
+        tag, hops_shown = "", hops
     else:
         t_all = np.concatenate([t for t, _ in s.values()])
         t0, t1 = t_all.min(), t_all.max()
@@ -858,6 +915,9 @@ def main(argv=None):
     t0 = args.t0 if args.t0 is not None else t0
     t1 = args.t1 if args.t1 is not None else t1
 
+    global TICK_S, TAU_MAX_NM
+    TICK_S = args.tick
+    TAU_MAX_NM = args.tau_max
     import matplotlib
     if args.save:
         matplotlib.use("Agg")

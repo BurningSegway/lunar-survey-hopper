@@ -345,7 +345,7 @@ constexpr size_t ODRIVE_FOR_AXIS[3]   = { 1, 2, 0 };
 constexpr float  WHEEL_TORQUE_SIGN[3] = { -1.0f, 1.0f, -1.0f };
 
 // Per-axis enable {x, y, z}. Disabled axes get zero torque.
-constexpr bool   LQR_AXIS_ENABLED[3]  = { true, true, true };
+constexpr bool   LQR_AXIS_ENABLED[3]  = { false, false, true };
 
 // IMU data older than this disables torque output.
 constexpr uint32_t ATTITUDE_STALE_TIMEOUT_MS = 50;
