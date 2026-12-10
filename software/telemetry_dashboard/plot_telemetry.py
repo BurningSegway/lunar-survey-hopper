@@ -595,18 +595,21 @@ def add_qe_columns(s: Series):
 def add_body_rate_columns(s: Series):
     """Body rates [deg/s]: BodyRateX/Y/Z from the gyro, QBodyRateX/Y/Z from the attitude quaternion.
 
+    Newer firmware prints the live gyro as GyroX..Z [rad/s] at all times; that is used when present.
+
     Older firmware prints omega-x..z from the LQR state, which it only updates while the controller
     runs: gyro samples outside control (torque exactly zero) that repeat the previous value exactly
     are stale and hidden. A live gyro never repeats on all three axes, so firmware that always
     prints the gyro keeps its full trace.
     The quaternion rate, w = 2 vec(conj(q_k) (x) q_k+1) / dt, covers the whole recording; IMU
     samples that repeat the previous attitude (frozen output) are skipped."""
-    w = joint(s, "omega-x", "omega-y", "omega-z")
+    gyro = joint(s, "GyroX", "GyroY", "GyroZ")
+    w = gyro if gyro is not None else joint(s, "omega-x", "omega-y", "omega-z")
     if w is not None:
         tw, wv = w
         wv = np.degrees(wv)
         tau = joint(s, "LQR-tau-x", "LQR-tau-y", "LQR-tau-z")
-        if tau is not None:
+        if tau is not None and gyro is None:
             tt, tv = tau
             k = np.clip(np.searchsorted(tt, tw), 0, len(tt) - 1)
             off = ~((tt[k] == tw) & np.any(tv[k] != 0, axis=1))
@@ -691,11 +694,14 @@ TAU_MAX_NM = 0.49   # torque limit in the firmware (TAU_MAX_NM), set from --tau-
 
 
 def set_time_ticks(ax, t0, t1):
-    """1 s ticks on the time axis; for long windows a coarser 'nice' step with at most ~60 ticks."""
+    """1 s ticks on the time axis; for long windows a coarser 'nice' step with at most ~60 ticks,
+    for windows under 5 s a finer one (0.1 s for a ~1 s window)."""
     from matplotlib.ticker import MultipleLocator
     step = TICK_S or 1.0
     if TICK_S is None and t1 - t0 > 60:
         step = niceish_step((t1 - t0) / 60)
+    elif TICK_S is None and t1 - t0 < 5:
+        step = niceish_step((t1 - t0) / 15)
     ax.xaxis.set_major_locator(MultipleLocator(step))
     n = (t1 - t0) / step
     if n > 30:
@@ -829,18 +835,21 @@ def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
                     (f"{n} error", [(f"TrackErr{n}", "est", "C0"), (f"ViconTrackErr{n}", "vicon", "C3")])]
             A = a.upper()
             if f"BodyRate{A}" in s or f"QBodyRate{A}" in s:   # gyro (control only) + from attitude
-                rows.append((f"body rate {a}", [(f"QBodyRate{A}", "pred", "C1"), (f"BodyRate{A}", "est", "C0")],
-                             {"unit": "[deg/s]"}))
+                rows.append((f"body rate {a}", [(f"BodyRate{A}", "est", "C0")], {"unit": "[deg/s]"}))
             if f"LQR-tau-{a}" in s:
                 rows.append((f"{n} torque", [(f"LQR-tau-{a}", "est", "C2")],
                              {"unit": "[Nm]", "hlines": [TAU_MAX_NM, -TAU_MAX_NM],
                               "hline_label": f"limit ±{TAU_MAX_NM:g} Nm"}))
             fig = fig_triplet(plt, s, rows, "[deg]", t0, t1, [],   # no hop shading
                               f"Reference tracking, {n.lower()}: attitude vs q_ref*r, error = conj(q_ref*r) q{tag}")
+            burns = [h for h in hops if h.t_cutoff > t0 and h.t_launch < t1]
             if len(tr) and (t0 < tr[0] or t1 > tr[-1]):    # window wider than the control span: mark it
                 for i, ax in enumerate(fig.axes):
                     ax.axvspan(tr[0], tr[-1], color="C2", alpha=0.08, lw=0,
                                label="control active" if i == 0 else None)
+                    for j, h in enumerate(burns):          # propulsion: launch to cutoff
+                        ax.axvspan(h.t_launch, h.t_cutoff, color="C1", alpha=0.12, lw=0,
+                                   label="propulsion" if i == 0 and j == 0 else None)
                 fig.axes[0].legend(loc="upper left", fontsize=8, ncol=4, framealpha=0.7)
             figs.append((f"tracking_{n.lower()}", fig))
     if want("position") and "PosE" in s:
@@ -888,6 +897,10 @@ def main(argv=None):
                     help="torque limit drawn on the torque plots (firmware TAU_MAX_NM, default 0.49)")
     ap.add_argument("--pad", type=float, default=0.0, metavar="S",
                     help="with the reference window: also show S seconds before and after it")
+    ap.add_argument("--trim-end", type=float, default=0.0, metavar="S",
+                    help="with the reference window: end it S seconds earlier (e.g. control still on after landing)")
+    ap.add_argument("--from-launch", action="store_true",
+                    help="with the reference window: start it where the propulsion starts (hop launch)")
     ap.add_argument("--tick", type=float, metavar="S",
                     help="time axis tick spacing [s] (default 1 s, coarser for windows over 60 s)")
     ap.add_argument("--align", choices=["hop", "global", "none"], default="hop",
@@ -963,7 +976,13 @@ def main(argv=None):
         tag = f" - hop {h.index}"
         hops_shown = [h]
     elif ref_span is not None:
-        t0, t1 = ref_span[0] - args.pad, ref_span[1] + args.pad   # reference start to end (+ --pad)
+        t0, t1 = ref_span[0] - args.pad, ref_span[1] + args.pad - args.trim_end   # reference window
+        if args.from_launch:                                      # start where the propulsion starts
+            near = [h for h in hops if abs(h.t_cutoff - ref_span[0]) < 2.0]
+            if near:
+                t0 = min(near, key=lambda h: abs(h.t_cutoff - ref_span[0])).t_launch
+            else:
+                print("--from-launch: no launch found just before the control start", file=sys.stderr)
         tag, hops_shown = "", hops
     else:
         t_all = np.concatenate([t for t, _ in s.values()])
