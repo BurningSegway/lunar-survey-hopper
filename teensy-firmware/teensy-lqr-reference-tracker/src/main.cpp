@@ -434,12 +434,12 @@ void referenceAttitude(float t, float r[3]) {
   //   SINE  : theta_z = A * sin(2*pi*(t - hold) / period)
   //           (starts at 0, so no jump at the end of the hold)
   enum class ZTest { SQUARE, SINE };
-  constexpr ZTest Z_TEST = ZTest::SQUARE;
+  constexpr ZTest Z_TEST = ZTest::SINE;
   constexpr float DEG = PI / 180.0f;
   constexpr float Z_AMPLITUDE_DEG = 60.0f;
   constexpr float Z_HOLD_ZERO_S = 3.0f;
   constexpr float Z_STEP_DURATION_S = 5.0f;
-  constexpr float Z_SINE_PERIOD_S = 2.0f;
+  constexpr float Z_SINE_PERIOD_S = 16.0f;
 
   float thetaZ;
   if (t < Z_HOLD_ZERO_S) {
