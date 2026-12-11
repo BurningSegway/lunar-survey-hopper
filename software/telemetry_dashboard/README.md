@@ -185,11 +185,15 @@ if that channel was not recorded. It gets a figure with the robot and Vicon atti
 For reference-tracking tests, `--figs tracking` draws only the tracking figures, one per controlled axis
 (`<csv>_tracking_roll.png` etc. with `--save`). Each shows the attitude with the reference `q_ref ⊗ r` (and Vicon,
 if recorded), the tracking error `conj(q_ref ⊗ r) ⊗ q` (columns `TrackErrRoll/Pitch/Yaw`), the body rate in deg/s,
-and the LQR torque `LQR-tau-*` with the ±`--tau-max` limit (default 0.49 Nm). The body rate is the gyro,
+the LQR torque `LQR-tau-*` with the ±`--tau-max` limit (default 0.49 Nm), and the reaction wheel speed
+`WheelX/Y/Z` in rpm about each body axis (from `odrvN-vel`, mapped and signed as in the firmware: x = odrv1 (−),
+y = odrv2 (+), z = odrv0 (−)). The body rate is the gyro,
 `BodyRateX/Y/Z`: `GyroX/Y/Z` when logged (always live), otherwise `omega-*`; firmware that only updates it while the controller runs leaves stale,
 repeated values outside control, and those are hidden; `QBodyRateX/Y/Z`, computed from the attitude quaternion, can be
 plotted with `-c`. The axes are the ones with a non-zero `r` or LQR torque, or set them with
-`--axes yaw`. `--figs` takes any of `tracking,position,velocity,attitude,reference,qe,trajectory`.
+`--axes yaw`. `--figs tracking-all` puts all axes in one figure instead: one row each for attitude (reference
+dash-dotted), error, body rate, torque and wheel speed, one colour per axis (roll blue, pitch red, yaw purple). `--figs` takes any
+of `tracking,tracking-all,position,velocity,attitude,reference,qe,trajectory`.
 When the file has a reference, t = 0 is where the reference starts (controller engaged) and the plots end where it
 ends. `--file-time` switches back to time since the start of the file. Time ticks are 1 s apart, coarser for windows
 over 60 s and finer for windows under 5 s; `--tick S` sets the spacing. `--pad S` also shows S seconds before and after the reference window (e.g. `--pad 10`), with the

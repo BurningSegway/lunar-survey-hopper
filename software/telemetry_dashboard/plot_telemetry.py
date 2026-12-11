@@ -592,6 +592,19 @@ def add_qe_columns(s: Series):
             s[f"{name}{n}"] = (tv[ok], e[:, i])
 
 
+# Reaction wheels (firmware ODRIVE_FOR_AXIS / WHEEL_TORQUE_SIGN): body axis -> (ODrive, sign of its
+# positive rotation along that axis). ODrive velocity is in turns/s.
+WHEEL_FOR_AXIS = {"x": ("odrv1", -1.0), "y": ("odrv2", 1.0), "z": ("odrv0", -1.0)}
+
+
+def add_wheel_columns(s: Series):
+    """WheelX/Y/Z: reaction wheel speed about each body axis [rpm], from odrvN-vel [turns/s]."""
+    for a, (od, sign) in WHEEL_FOR_AXIS.items():
+        if f"{od}-vel" in s:
+            t, v = s[f"{od}-vel"]
+            s[f"Wheel{a.upper()}"] = (t, sign * 60.0 * v)
+
+
 def add_body_rate_columns(s: Series):
     """Body rates [deg/s]: BodyRateX/Y/Z from the gyro, QBodyRateX/Y/Z from the attitude quaternion.
 
@@ -818,7 +831,20 @@ def _equal_3d(ax):
     ax.set_zlim3d(max(lims[2, 0], c[2] - r), max(lims[2, 0], c[2] - r) + 2 * r)
 
 
-FIGURES = ["tracking", "position", "velocity", "attitude", "reference", "qe", "trajectory"]
+def mark_control(fig, tr, hops, t0, t1):
+    """Shade the control span (green) and the propulsion phases (orange) when the window is wider."""
+    if not len(tr) or not (t0 < tr[0] or t1 > tr[-1]):
+        return
+    burns = [h for h in hops if h.t_cutoff > t0 and h.t_launch < t1]
+    for i, ax in enumerate(fig.axes):
+        ax.axvspan(tr[0], tr[-1], color="C2", alpha=0.08, lw=0, label="control active" if i == 0 else None)
+        for j, h in enumerate(burns):          # propulsion: launch to cutoff
+            ax.axvspan(h.t_launch, h.t_cutoff, color="C1", alpha=0.12, lw=0,
+                       label="propulsion" if i == 0 and j == 0 else None)
+    fig.axes[0].legend(loc="upper left", fontsize=8, ncol=4, framealpha=0.7)
+
+
+FIGURES = ["tracking", "tracking-all", "position", "velocity", "attitude", "reference", "qe", "trajectory"]
 
 
 def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
@@ -840,18 +866,33 @@ def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
                 rows.append((f"{n} torque", [(f"LQR-tau-{a}", "est", "C2")],
                              {"unit": "[Nm]", "hlines": [TAU_MAX_NM, -TAU_MAX_NM],
                               "hline_label": f"limit ±{TAU_MAX_NM:g} Nm"}))
+            if f"Wheel{A}" in s:
+                rows.append((f"wheel {a}", [(f"Wheel{A}", "est", "C5")], {"unit": "[rpm]"}))
             fig = fig_triplet(plt, s, rows, "[deg]", t0, t1, [],   # no hop shading
                               f"Reference tracking, {n.lower()}: attitude vs q_ref*r, error = conj(q_ref*r) q{tag}")
-            burns = [h for h in hops if h.t_cutoff > t0 and h.t_launch < t1]
-            if len(tr) and (t0 < tr[0] or t1 > tr[-1]):    # window wider than the control span: mark it
-                for i, ax in enumerate(fig.axes):
-                    ax.axvspan(tr[0], tr[-1], color="C2", alpha=0.08, lw=0,
-                               label="control active" if i == 0 else None)
-                    for j, h in enumerate(burns):          # propulsion: launch to cutoff
-                        ax.axvspan(h.t_launch, h.t_cutoff, color="C1", alpha=0.12, lw=0,
-                                   label="propulsion" if i == 0 and j == 0 else None)
-                fig.axes[0].legend(loc="upper left", fontsize=8, ncol=4, framealpha=0.7)
+            mark_control(fig, tr, hops, t0, t1)
             figs.append((f"tracking_{n.lower()}", fig))
+    if want("tracking-all") and "RefRoll" in s:
+        # All axes in one figure: one row per quantity, one colour per axis (reference dash-dotted)
+        axes = axes or ["Roll", "Pitch", "Yaw"]
+        col = {"Roll": "C0", "Pitch": "C3", "Yaw": "C4"}
+        xyz = {n: "xyz"[rpy.index(n)] for n in axes}
+        rows = [("attitude", [c for n in axes for c in ((n, "est", col[n]), (f"Ref{n}", "ref", col[n]))]),
+                ("error", [(f"TrackErr{n}", "est", col[n]) for n in axes])]
+        if any(f"BodyRate{xyz[n].upper()}" in s for n in axes):
+            rows.append(("body rate", [(f"BodyRate{xyz[n].upper()}", "est", col[n]) for n in axes],
+                         {"unit": "[deg/s]"}))
+        if any(f"LQR-tau-{xyz[n]}" in s for n in axes):
+            rows.append(("torque", [(f"LQR-tau-{xyz[n]}", "est", col[n]) for n in axes],
+                         {"unit": "[Nm]", "hlines": [TAU_MAX_NM, -TAU_MAX_NM],
+                          "hline_label": f"limit ±{TAU_MAX_NM:g} Nm"}))
+        if any(f"Wheel{xyz[n].upper()}" in s for n in axes):
+            rows.append(("wheel speed", [(f"Wheel{xyz[n].upper()}", "est", col[n]) for n in axes],
+                         {"unit": "[rpm]"}))
+        fig = fig_triplet(plt, s, rows, "[deg]", t0, t1, [],
+                          f"Reference tracking, {', '.join(a.lower() for a in axes)}{tag}")
+        mark_control(fig, s["RefYaw"][0], hops, t0, t1)
+        figs.append(("tracking_all", fig))
     if want("position") and "PosE" in s:
         rows = [(n, [(f"Pos{n}", "est", "C0"), (f"Pred{n}", "pred", "C1"), (f"Vicon{n}", "vicon", "C3")]) for n in "ENU"]
         figs.append(("position", fig_triplet(plt, s, rows, "[m]", t0, t1, hops, f"Position, ENU from launch{tag}")))
@@ -935,6 +976,7 @@ def main(argv=None):
         add_vicon_columns(s, aligns, args.vel_window)
     add_qe_columns(s)
     add_body_rate_columns(s)
+    add_wheel_columns(s)
 
     # Time axis: t = 0 where the reference starts (controller engaged), unless --file-time
     ref_span = None
@@ -1031,7 +1073,7 @@ def main(argv=None):
 
     if args.title is not None:   # own title; {axis}, {fig} and {file} are filled in per figure
         for name, fig in figs:
-            axis = name.split("_", 1)[1].capitalize() if name.startswith("tracking_") else ""
+            axis = name.split("_", 1)[1].capitalize() if name.startswith("tracking_") and name != "tracking_all" else ""
             title = (args.title.replace("{axis}", axis).replace("{fig}", name)
                      .replace("{file}", args.csv.stem))
             fig.suptitle(title)
