@@ -196,6 +196,9 @@ over 60 s and finer for windows under 5 s; `--tick S` sets the spacing. `--pad S
 control-active span shaded in the tracking figure. `--from-launch` starts the window at the propulsion start
 (the hop launch) instead; the propulsion phase, launch to cutoff, is shaded as well. `--trim-end S` ends the window S seconds
 before the control ends, e.g. `--trim-end 0.05` to leave out the time on the ground before the controller turns off.
+`--title "TEXT"` replaces the figure titles. `{axis}` becomes Roll/Pitch/Yaw in the per-axis tracking figures,
+`{fig}` the figure name and `{file}` the CSV name, e.g. `--title "All-axis regulation 7, {axis}"`; `--title ""` drops
+the title.
 If the Pi's clock jumps by days during a recording, the gap is closed and a warning is printed.
 Vicon timestamps are corrected by `ViconLatencyMs` by default, because frames can arrive at the Pi in bursts.
 Pass `--raw-vicon-time` to keep the arrival times.

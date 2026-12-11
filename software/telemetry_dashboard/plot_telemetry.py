@@ -919,6 +919,9 @@ def main(argv=None):
                     help=f"which standard figures to draw, from: {', '.join(FIGURES)} (default: all that have data)")
     ap.add_argument("--axes", metavar="A,B,...",
                     help="axes in the tracking figure: roll,pitch,yaw (default: the ones the controller acted on)")
+    ap.add_argument("--title", metavar="TEXT",
+                    help="figure title instead of the default; {axis} (Roll/Pitch/Yaw), {fig} and {file} are "
+                         "filled in per figure, e.g. \"Hop 7, {axis}\"; \"\" for no title")
     ap.add_argument("--save", type=Path, metavar="DIR", help="save PNGs to DIR instead of showing windows")
     args = ap.parse_args(argv)
 
@@ -1025,6 +1028,13 @@ def main(argv=None):
             if which and "tracking" in which and "qe-x" in s and "RefRoll" not in s:
                 hint = ": the controller never ran in this recording (qe-x..z hold one value, so there is no reference)"
             sys.exit(f"none of the requested figures has data{hint} (see --list)")
+
+    if args.title is not None:   # own title; {axis}, {fig} and {file} are filled in per figure
+        for name, fig in figs:
+            axis = name.split("_", 1)[1].capitalize() if name.startswith("tracking_") else ""
+            title = (args.title.replace("{axis}", axis).replace("{fig}", name)
+                     .replace("{file}", args.csv.stem))
+            fig.suptitle(title)
 
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
