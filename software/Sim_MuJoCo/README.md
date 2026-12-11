@@ -889,6 +889,56 @@ spend much of their energy on it (all 221 J in the robot would give
 / ~28 m Moon, but landed on its rigid stop and tipped 3 of 12 benchmark drops).
 Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
 
+## Lava tube cave
+
+A lava tube with a single skylight, made from a real lidar scan: NASA
+TubeX's Valentine Cave (Lava Beds National Monument, California), about 200 m
+of tube with a loop round a pillar and side branches, 3-10 m wide and a few
+metres high. For now it is a standalone scene, `build/Cave_Scene.xml`; it is
+not yet under the moon terrain.
+
+Download the scan (10 cm point spacing, 7.6 MB) and generate the cave:
+
+```sh
+mkdir -p build/Testing/Temporary/valentine-cave
+curl -L -o build/Testing/Temporary/valentine-cave/Valentine_TUBE_UTM_10cm.copc.laz https://prod-is-usgs-sb-prod-publish.s3.amazonaws.com/6a2c1f771ba49b14390b0bd3/Valentine_TUBE_UTM_10cm.copc.laz
+.venv/bin/python build/convert_cave.py
+.venv/bin/python -m mujoco.viewer --mjcf=build/Cave_Scene.xml
+```
+
+The converter writes `build/cave.obj` (what you see), `build/cave_shell.xml`
+(collision) and `build/cave_ground.xml` (a flat ground at z = 0 with the
+skylight hole). In the viewer, key 1 hides the ground so you can look into the
+cave from above (the cave's faces only show from inside), and 3 shows the
+collision shell. Three balls fall through the skylight at the start and roll
+down the tube's floor in Moon gravity.
+
+How it is made:
+
+- The scan only has wall points. On a 25 cm voxel grid, a voxel counts as
+  inside the cave if there is wall in at least 5 of the 6 axis directions
+  (4 of 6 leaked over the roof into the open). This closes the scan's open
+  ends and data shadows. The surface then comes from marching cubes on the
+  smoothed air (half the scan points within 19 cm of it, 90 % within 44 cm;
+  the rest are mostly at the scan's open ends, which are closed off).
+- Skylight (`--skylight EAST NORTH` in UTM, `--radius`, default 2 m): a
+  vertical shaft cut from the ceiling up to the surface. By default it is over
+  the roomiest spot, the wide chamber at the north end. The surface is
+  `--cover` (3 m) above the cave's highest point, which makes the cave
+  17.6 m deep and the drop from the skylight about 15.6 m.
+- Collision: MuJoCo collides with a mesh's convex hull, so the cave can't be
+  one mesh. Instead it is a shell of 8000 thin prisms (`--shell-faces`): each
+  triangle of a coarser copy of the surface, extruded 30 cm into the rock.
+  The contact is the same as the moon terrain's. The scene compiles in
+  0.3 s and runs about 7x faster than real time; balls thrown at 7 m/s
+  (landing speed) bounce off the walls and stay inside.
+- Cave frame: x east, y north, z up, with the origin at the centre of the
+  skylight on the surface.
+
+Data: Whelley, P.L., Garry, W.B., Richardson, J.A., Young, K. (2026). NASA
+TubeX Valentine Cave: 2018 Valentine LiDAR. U.S. Geological Survey data
+release, https://doi.org/10.5066/P14AC3J5.
+
 ## Benchmarks
 
 - `python -m benchmarks.lqr_benchmark --label NAME [--compare OTHER]`:
@@ -1126,6 +1176,9 @@ Run controller, telemetry, and available headless MuJoCo tests with:
 The headless model tests require the locally generated
 `build/terrain_height.bin` and are skipped with a setup hint when it is
 absent.
+`build/terrain.obj` and `build/terrain_height.bin` and are skipped with a setup
+hint when either file is absent. The cave scene tests are skipped likewise
+until `build/convert_cave.py` has been run.
 
 ## Citations
 

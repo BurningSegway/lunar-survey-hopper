@@ -105,6 +105,16 @@ energy). Robot 4.196 kg, J = diag(J_c) in flight (foot wound), spawn 1 cm
 above the ground (starting in it, the firm foot ejects the robot).
 `RW_PID.cpp` is the firmware-side PID, for the eventual port.
 
+Lava tube (user's request, step 1 of 2: cave first, then under the moon
+map): `build/convert_cave.py` turns the Valentine Cave scan (USGS, LAZ,
+download in its docstring/README) into `cave.obj` + `cave_shell.xml`
+(8000 convex prisms: MuJoCo collides with a mesh's convex hull, and 3.2.3's
+wheel has no sdflib plugin) + `cave_ground.xml`, viewed in the standalone
+`build/Cave_Scene.xml`. Cave frame origin = skylight centre on the surface.
+For step 2: the terrain heightfield is solid from its base up, so it would
+fill a cave below it, and it can't have a hole; and the cave (95 x 201 m)
+is larger than the 100 x 100 m map.
+
 ## Gotchas learned the hard way
 
 - Right after `mj_step`, `qpos` is one step ahead of `xpos`/`site_xpos`. Tag

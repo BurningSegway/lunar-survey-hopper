@@ -5,6 +5,10 @@ pointclouds/
 # Generated terrain (build/convert_terrain.py) and the extracted moon-surface
 # source; the trimmed download build/moon-surface.zip is tracked with Git LFS.
 build/terrain_height.bin
+# Generated cave (build/convert_cave.py) from the downloaded scan in build/Testing/
+build/cave.obj
+build/cave_shell.xml
+build/cave_ground.xml
 build/Testing/
 # Model dumps saved by the MuJoCo viewer
 *.mjb

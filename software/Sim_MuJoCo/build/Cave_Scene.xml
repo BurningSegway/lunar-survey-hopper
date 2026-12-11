@@ -1,0 +1,45 @@
+<mujoco model="lava_tube_cave">
+  <!-- Standalone lava tube (Valentine Cave scan) with one skylight, before
+       it goes under the moon terrain. Generate cave.obj, cave_shell.xml and
+       cave_ground.xml with build/convert_cave.py. View it with
+         .venv/bin/python -m mujoco.viewer --mjcf=build/Cave_Scene.xml
+       Key 1 hides the ground (look into the cave from above), 3 shows the
+       collision shell. Cave frame: x east, y north, origin at the
+       skylight's centre on the surface. -->
+  <compiler angle="degree"/>
+  <option timestep="0.001" gravity="0 0 -1.62"/>
+  <visual>
+    <headlight ambient="0.25 0.25 0.25" diffuse="0.5 0.5 0.5"/>
+    <map znear="0.01"/>
+    <!-- Sharper edge of the sunlit patch under the skylight -->
+    <quality shadowsize="8192"/>
+  </visual>
+
+  <asset>
+    <mesh name="cave_mesh" file="cave.obj"/>
+  </asset>
+
+  <include file="cave_shell.xml"/>
+  <include file="cave_ground.xml"/>
+
+  <worldbody>
+    <light pos="0 0 30" dir="0 0 -1" directional="true"/>
+    <geom name="cave_visual" type="mesh" mesh="cave_mesh" contype="0" conaffinity="0"
+          rgba="0.42 0.36 0.32 1"/>
+
+    <!-- Test balls (0.15 m, about the robot's size) that fall through the
+         skylight onto the cave floor at the start. -->
+    <body name="ball_0" pos="0 0 2">
+      <freejoint/>
+      <geom type="sphere" size="0.15" mass="1" rgba="0.2 0.6 0.8 1"/>
+    </body>
+    <body name="ball_1" pos="0.8 0.4 4">
+      <freejoint/>
+      <geom type="sphere" size="0.15" mass="1" rgba="0.9 0.5 0.1 1"/>
+    </body>
+    <body name="ball_2" pos="-0.6 -0.7 6">
+      <freejoint/>
+      <geom type="sphere" size="0.15" mass="1" rgba="0.9 0.9 0.9 1"/>
+    </body>
+  </worldbody>
+</mujoco>
