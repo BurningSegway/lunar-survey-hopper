@@ -54,9 +54,12 @@ drawn in a plain colour. (There used to be a separate visual mesh, the full
 326k-triangle OBJ: it showed finer ground than was simulated, z-fought with
 the heightfield, and took 35-40 % of the drawing time on an MX550.)
 
-The converter prints the `size` of `terrain_heightfield` and the `pos` of
-`terrain_collision` for the MJCF; update those when the terrain changes. It
-also reads other OBJ files (or a ZIP holding one) via `--input`.
+The converter also writes `build/terrain.xml`, the terrain that
+`build/Jumping_Robot.xml` includes (the heightfield with its `size` and the
+`pos` of `terrain_collision`); contact and colour are the model's `terrain`
+class. `build/convert_cave.py --terrain` rewrites it with the lava tube (see
+"Lava tube cave"); rerun `convert_terrain.py` for the plain terrain. It also
+reads other OBJ files (or a ZIP holding one) via `--input`.
 
 `build/moon-surface.zip` is trimmed from the Sketchfab download to what the
 converter uses: the OBJ (with its `.mtl`) in `source/MoonSurface.zip` and
@@ -894,14 +897,58 @@ Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
 A lava tube with a single skylight, made from a real lidar scan: NASA
 TubeX's Valentine Cave (Lava Beds National Monument, California), about 200 m
 of tube with a loop round a pillar and side branches, 3-10 m wide and a few
-metres high. For now it is a standalone scene, `build/Cave_Scene.xml`; it is
-not yet under the moon terrain.
+metres high. It goes under the moon terrain, cropped to the map, with its
+skylight 15 m north of the spawn; the whole cave is also a standalone scene,
+`build/Cave_Scene.xml`.
 
-Download the scan (10 cm point spacing, 7.6 MB) and generate the cave:
+Download the scan (10 cm point spacing, 7.6 MB) and put the cave under the
+terrain (after `build/convert_terrain.py`, see Setup):
 
 ```sh
 mkdir -p build/Testing/Temporary/valentine-cave
 curl -L -o build/Testing/Temporary/valentine-cave/Valentine_TUBE_UTM_10cm.copc.laz https://prod-is-usgs-sb-prod-publish.s3.amazonaws.com/6a2c1f771ba49b14390b0bd3/Valentine_TUBE_UTM_10cm.copc.laz
+.venv/bin/python build/convert_cave.py --terrain
+.venv/bin/python -m jumper_sim
+```
+
+### Under the moon terrain
+
+`--terrain` rewrites `build/terrain.xml` (and writes `cave_map.obj` and
+`terrain_height_{south,north,west,east}.bin`); rerun
+`build/convert_terrain.py` to go back to the plain terrain.
+
+- Placement: the skylight at (0, 15) (`--place X Y`), the cave turned
+  -15 deg (`--yaw`), cropped 3 m inside the map's edges. Of the placements
+  searched this keeps the most cave (69 % of its air, ~2800 m^3) with the
+  skylight on flat ground (0.3 m of relief round it) away from the spawn.
+- Depth: the cave's highest roof at z = -1 m (`--roof-z`), below the
+  heightfield's base (-0.39 m). A heightfield is solid from its base up, so a
+  cave above that would be filled. The floor under the skylight is about
+  9.6 m down; the deepest floor -11.8 m.
+- Skylight: a heightfield cannot have a hole, so the terrain is split into
+  four heightfields (`terrain_collision` and `terrain_collision_north`,
+  `_west`, `_east`) round a square window of cells over the skylight. The
+  window is paved with convex prisms, two per cell (the heightfield's own
+  triangles, 1 m deep), except the cells over the 2 m hole; the shaft reaches
+  up into them. The robot rests on them exactly as on the heightfield.
+- Lidar: the ray caster stitches the pieces back into one grid, and sees the
+  window prisms and the cave shell; it agrees with MuJoCo's own rays (apart
+  from `mj_ray`'s known hits on a heightfield's edge above the ground) and the
+  GPU caster agrees with it. From above ground, rays reach the cave only
+  through the window, which keeps the CPU caster at its old cost on the
+  surface (~50 us/ray; ~300 us/ray in the shaft).
+- Cost: each shell triangle is a geom, and MuJoCo moves every geom each step;
+  the cropped cave keeps the whole cave's resolution (5500 shell prisms, 1100
+  window prisms). A MuJoCo step takes ~140 us instead of ~30 us; a 6 s hop
+  with the CPU lidar runs 17 % slower than on the plain terrain.
+- Drawing: the heightfield pieces and the window prisms are drawn as
+  simulated, in the terrain colour (no separate visual mesh), and the cave
+  by its own mesh. In the viewer, key 2 hides the ground so you can see the
+  cave from above.
+
+### Standalone scene
+
+```sh
 .venv/bin/python build/convert_cave.py
 .venv/bin/python -m mujoco.viewer --mjcf=build/Cave_Scene.xml
 ```
@@ -1174,11 +1221,10 @@ Run controller, telemetry, and available headless MuJoCo tests with:
 ```
 
 The headless model tests require the locally generated
-`build/terrain_height.bin` and are skipped with a setup hint when it is
-absent.
-`build/terrain.obj` and `build/terrain_height.bin` and are skipped with a setup
-hint when either file is absent. The cave scene tests are skipped likewise
-until `build/convert_cave.py` has been run.
+`build/terrain_height.bin` and `build/terrain.xml` and are skipped with a
+setup hint when either is absent. The cave tests are skipped likewise
+until `build/convert_cave.py` (standalone scene) and `build/convert_cave.py
+--terrain` (cave under the map) have been run.
 
 ## Citations
 

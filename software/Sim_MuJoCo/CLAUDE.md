@@ -21,8 +21,10 @@ pip --python .venv/bin/python install -r requirements.txt  # venv has no pip of 
 ```
 
 Headless rendering, if ever needed: `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa`.
-Model tests need the generated `build/terrain_height.bin`
+Model tests need the generated `build/terrain.xml` and `terrain_height.bin`
 (see README "Setup"); they are skipped without them.
+The suite runs either terrain (plain or with the cave). With a busy GPU (2 GB
+MX550) Warp runs out of memory: `CUDA_VISIBLE_DEVICES=` forces the numpy caster.
 
 ## Hard constraints
 
@@ -105,15 +107,21 @@ energy). Robot 4.196 kg, J = diag(J_c) in flight (foot wound), spawn 1 cm
 above the ground (starting in it, the firm foot ejects the robot).
 `RW_PID.cpp` is the firmware-side PID, for the eventual port.
 
-Lava tube (user's request, step 1 of 2: cave first, then under the moon
-map): `build/convert_cave.py` turns the Valentine Cave scan (USGS, LAZ,
-download in its docstring/README) into `cave.obj` + `cave_shell.xml`
-(8000 convex prisms: MuJoCo collides with a mesh's convex hull, and 3.2.3's
-wheel has no sdflib plugin) + `cave_ground.xml`, viewed in the standalone
-`build/Cave_Scene.xml`. Cave frame origin = skylight centre on the surface.
-For step 2: the terrain heightfield is solid from its base up, so it would
-fill a cave below it, and it can't have a hole; and the cave (95 x 201 m)
-is larger than the 100 x 100 m map.
+Terrain: `build/terrain.xml`, a generated include (`convert_terrain.py`;
+contact and colour in the model's `terrain` class, drawn as simulated, no
+visual mesh). Lava tube (user's request): `build/convert_cave.py` turns
+the Valentine Cave scan (USGS LAZ, download in README) into a cave with one
+skylight. `--terrain` puts it under the map (user chose cropping to fit:
+skylight (0, 15), yaw -15 deg, roof at z -1 m below the heightfield's base
+-0.39, since a heightfield is solid from its base up) and rewrites
+terrain.xml: heightfield split into 4 pieces round a window of cell prisms
+with the hole, cave shell of 5500 convex prisms (MuJoCo collides with a
+mesh's convex hull; 3.2.3's wheel has no sdflib), all ground geoms named
+`terrain_collision*` / `cave_shell_*` (`terrain_geom_ids`). Ray caster
+stitches the pieces, window cells are a pit bounded at the base, prisms in
+`static_objects` (cave only via the window from above). ~6.6k static geoms:
+MuJoCo step 140 us vs 30 (every geom is moved each step). Standalone whole cave: `build/Cave_Scene.xml`.
+The cave ceiling is 2-4 m; Moon hops reach ~9 m.
 
 ## Gotchas learned the hard way
 

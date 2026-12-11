@@ -18,12 +18,12 @@ from jumper_sim.simulation import JumperSimulation, ReactionWheelTuning
 from jumper_sim.telemetry import TelemetryPayload
 
 MODEL_PATH = Path(__file__).resolve().parents[1] / "build" / "Jumping_Robot.xml"
-TERRAIN_ASSETS = (MODEL_PATH.parent / "terrain_height.bin",)
+TERRAIN_ASSETS = (MODEL_PATH.parent / "terrain_height.bin", MODEL_PATH.parent / "terrain.xml")
 
 
 @unittest.skipUnless(
     MODEL_PATH.is_file() and all(path.is_file() for path in TERRAIN_ASSETS),
-    "Generate build/terrain_height.bin with build/convert_terrain.py "
+    "Generate build/terrain_height.bin and terrain.xml with build/convert_terrain.py "
     "before running app tests.",
 )
 class ViewerApplicationTests(unittest.TestCase):

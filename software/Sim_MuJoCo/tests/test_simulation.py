@@ -34,7 +34,7 @@ from jumper_sim.cube_model import (
     SENSOR_CUBE,
     dynamics as cube_dynamics,
 )
-from jumper_sim.ray_casting import TERRAIN_GEOM_GROUP, HeightfieldRayCaster
+from jumper_sim.ray_casting import TERRAIN_GEOM_GROUP, HeightfieldRayCaster, terrain_geom_ids
 from jumper_sim.flight_phase import FlightPhase
 from jumper_sim.ground_contact import FREE_FALL_DELAY
 from jumper_sim.pointcloud import PointCloudRecorder, read_arcs, read_ply, read_touchdowns
@@ -44,6 +44,19 @@ from jumper_sim.visualization import (
     MAP_READ_RGBA, WALK_SEGMENTS, draw_flight_target, draw_height_label, draw_landing_map,
     draw_landing_plane,
 )
+
+def heightfield_pieces(model):
+    """For each terrain heightfield geom, a test of whether (n, 2) points
+    are over it."""
+    tests = []
+    for g in terrain_geom_ids(model):
+        if model.geom_type[g] != mujoco.mjtGeom.mjGEOM_HFIELD:
+            continue
+        half = model.hfield_size[model.geom_dataid[g]][:2]
+        low, high = model.geom_pos[g][:2] - half, model.geom_pos[g][:2] + half
+        tests.append(lambda xy, low=low, high=high: np.all((xy >= low) & (xy <= high), axis=-1))
+    return tests
+
 
 def mujoco_ray_distances(model, data, origin, directions, max_range):
     """Reference distances from MuJoCo's mj_multiRay (NaN for no hit)."""
@@ -66,12 +79,12 @@ MODEL_PATH = Path(__file__).resolve().parents[1] / "build" / "Jumping_Robot.xml"
 # A cube face (half size 0.15 m) 1 cm above the spawn ground: dropped from
 # higher up, the controller rights the robot before it lands.
 ON_ITS_SIDE_HEIGHT = 0.16
-TERRAIN_ASSETS = (MODEL_PATH.parent / "terrain_height.bin",)
+TERRAIN_ASSETS = (MODEL_PATH.parent / "terrain_height.bin", MODEL_PATH.parent / "terrain.xml")
 
 
 @unittest.skipUnless(
     MODEL_PATH.is_file() and all(path.is_file() for path in TERRAIN_ASSETS),
-    "Generate build/terrain_height.bin with build/convert_terrain.py "
+    "Generate build/terrain_height.bin and terrain.xml with build/convert_terrain.py "
     "before running model tests.",
 )
 class SimulationTests(unittest.TestCase):
@@ -212,6 +225,17 @@ class SimulationTests(unittest.TestCase):
             directions /= np.linalg.norm(directions, axis=1, keepdims=True)
             a = fast.cast(np.array(origin), directions, reach)
             b = mujoco_ray_distances(self.model, self.data, origin, directions, reach)
+            # With the cave the heightfield is in pieces round the skylight;
+            # mj_ray misreports rays entering a heightfield through its side
+            # (hits above the ground at the edge, or misses it), so compare
+            # the rays that stay over the piece they start over (all, without
+            # the cave).
+            travel = np.fmax(np.nan_to_num(a, nan=reach), np.nan_to_num(b, nan=reach))
+            end = np.array(origin)[:2] + directions[:, :2] * travel[:, None]
+            same = [inside(np.array(origin[:2])) & inside(end) for inside in heightfield_pieces(self.model)]
+            same = np.any(same, axis=0)
+            self.assertGreater(same.mean(), 0.5)
+            a, b = a[same], b[same]
             np.testing.assert_array_equal(np.isfinite(a), np.isfinite(b))
             np.testing.assert_allclose(a[np.isfinite(a)], b[np.isfinite(b)], atol=1e-6)
 

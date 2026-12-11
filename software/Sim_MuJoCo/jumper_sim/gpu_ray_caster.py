@@ -67,6 +67,11 @@ class WarpRayCaster:
         v00 = (np.arange(rows - 1)[:, None] * cols + np.arange(cols - 1)[None, :]).ravel()
         v10, v01 = v00 + 1, v00 + cols
         v11 = v01 + 1
+        # Not the cells round a skylight (prisms in static_objects): their
+        # pit walls would hide the cave behind them.
+        solid = ~terrain.hole.ravel()
+        cell = solid[v00] & solid[v10] & solid[v01] & solid[v11]
+        v00, v10, v01, v11 = v00[cell], v10[cell], v01[cell], v11[cell]
         # The same split as the numpy caster: along the (0,0)-(1,1) diagonal.
         self._terrain_faces = np.concatenate([
             np.column_stack([v00, v10, v11]), np.column_stack([v00, v11, v01]),
@@ -78,7 +83,7 @@ class WarpRayCaster:
     def _build(self) -> None:
         vertices, faces = [self._terrain_vertices], [self._terrain_faces]
         count = len(self._terrain_vertices)
-        for obj in self.terrain.objects:
+        for obj in (*self.terrain.static_objects, *self.terrain.objects):
             vertices.append(obj.vertices)
             faces.append(obj.faces + count)
             count += len(obj.vertices)

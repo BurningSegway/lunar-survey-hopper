@@ -1,3 +1,4 @@
+from dataclasses import replace
 import importlib.util
 import math
 from pathlib import Path
@@ -95,6 +96,143 @@ class CaveSceneTests(unittest.TestCase):
             final, lowest = self.drop(positions, [np.multiply(7.0, direction)] * 3, 4.0)
             self.assertGreater(lowest, self.cave_bottom, f"{math.degrees(angle):.0f} deg")
             self.assertTrue((final[:, 2] < 0).all())
+
+
+ROBOT_MODEL = BUILD_DIR / "Jumping_Robot.xml"
+TERRAIN_XML = BUILD_DIR / "terrain.xml"
+
+
+def cave_on_the_map() -> bool:
+    return TERRAIN_XML.is_file() and "cave_shell_" in TERRAIN_XML.read_text()
+
+
+@unittest.skipUnless(
+    cave_on_the_map(),
+    "Put the cave under the terrain with build/convert_cave.py --terrain "
+    "(see README 'Lava tube cave')",
+)
+class CaveUnderTerrainTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from jumper_sim.ray_casting import HeightfieldRayCaster
+
+        cls.model = mujoco.MjModel.from_xml_path(str(ROBOT_MODEL))
+        cls.caster = HeightfieldRayCaster(cls.model)
+        rows, cols = np.nonzero(cls.caster.hole)
+        # The skylight: the middle of the heightfield's window.
+        cls.skylight = np.array([
+            cls.caster._x0 + cls.caster._dx * cols.mean(),
+            cls.caster._y0 + cls.caster._dy * rows.mean(),
+        ])
+        cls.cave_bottom = min(float(tile.vertices[:, 2].min()) for tile in cls.caster._cave_objects)
+
+    def simulation(self, x: float, y: float, z: float):
+        from jumper_sim.lidar import LIVOX_MID360
+        from jumper_sim.simulation import JumperSimulation
+
+        data = mujoco.MjData(self.model)
+        # Few lidar points: the CPU caster is slow in the shaft.
+        simulation = JumperSimulation(
+            self.model, data, "lqr", lidar=replace(LIVOX_MID360, point_fraction=0.02))
+        root = self.model.joint("root")
+        data.qpos[root.qposadr[0] : root.qposadr[0] + 3] = (x, y, z)
+        mujoco.mj_forward(self.model, data)
+        return simulation, data
+
+    def test_robot_drops_through_the_skylight_onto_the_cave_floor(self) -> None:
+        simulation, data = self.simulation(*self.skylight, 1.0)
+        scanned = []
+        scan = simulation.lidar.scan
+        simulation.lidar.scan = lambda *args: scanned.append(scan(*args)) or scanned[-1]
+        base = self.model.body("base_link").id
+        lowest = math.inf
+        while data.time < 6.0:
+            simulation.step()
+            lowest = min(lowest, float(data.xpos[base, 2]))
+        self.assertLess(data.xpos[base, 2], -3.0)  # in the cave, below its roof
+        self.assertGreater(lowest, self.cave_bottom)
+        self.assertTrue(simulation.robot_touches_terrain())  # the shell is ground
+        # On the way down the lidar saw the cave below the ground.
+        points = np.concatenate([returns.points for returns in scanned])
+        self.assertLess(float(np.min(points[:, 2])), -3.0)
+
+    def test_ground_round_the_skylight_holds(self) -> None:
+        x, y = self.skylight + (0.0, 2.6)  # on the window's prisms
+        simulation, data = self.simulation(x, y, 1.0)
+        while data.time < 3.0:
+            simulation.step()
+        ground = float(self.caster.height(np.array([x]), np.array([y]))[0])
+        self.assertGreater(data.xpos[self.model.body("base_link").id, 2], ground)
+        self.assertTrue(simulation.robot_touches_terrain())
+
+    def test_lidar_sees_down_the_skylight_onto_the_cave_floor(self) -> None:
+        origin = np.array([*self.skylight, 5.0])
+        rng = np.random.default_rng(0)
+        directions = rng.normal(size=(200, 3)) * (0.1, 0.1, 1.0)
+        directions[:, 2] = -1.0 - np.abs(directions[:, 2])  # within ~15 deg of down
+        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+        distances = self.caster.cast(origin, directions, 40.0)
+        self.assertFalse(np.isnan(distances).any())
+        floor = origin[2] + distances * directions[:, 2]
+        self.assertLess(np.median(floor), -5.0)  # well below the ground
+        # Same as MuJoCo's rays (group 2: terrain and window, 3: shell).
+        data = mujoco.MjData(self.model)
+        mujoco.mj_forward(self.model, data)
+        groups = np.array([0, 0, 1, 1, 0, 0], np.uint8)
+        base = self.model.body("base_link").id
+        reference = np.array([
+            mujoco.mj_ray(self.model, data, origin, d, groups, 1, base, np.zeros(1, np.int32))
+            for d in directions
+        ])
+        # MuJoCo hits each prism's convex hull, which at a sharp crease of the
+        # cave pokes a few cm past the neighbouring triangle.
+        difference = np.abs(distances - reference)
+        self.assertLess(float(difference.max()), 0.05)
+        self.assertGreater(float(np.mean(difference < 1e-3)), 0.95)
+
+    def test_gpu_caster_agrees_in_the_shaft_and_cave(self) -> None:
+        from jumper_sim.gpu_ray_caster import WarpRayCaster, gpu_available
+
+        if not gpu_available():
+            self.skipTest("needs an NVIDIA GPU (Warp)")
+        gpu = WarpRayCaster(self.caster)
+        rng = np.random.default_rng(1)
+        directions = rng.normal(size=(2000, 3))
+        directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+        for z in (5.0, -0.5, self.cave_bottom + 2.0):
+            origin = np.array([*self.skylight, z])
+            np.testing.assert_allclose(
+                gpu.cast(origin, directions, 40.0), self.caster.cast(origin, directions, 40.0),
+                atol=1e-3, err_msg=f"from z = {z}")
+
+    def test_ground_height_round_the_hole_and_none_over_it(self) -> None:
+        x, y = self.skylight
+        self.assertTrue(math.isnan(self.caster.height(np.array([x]), np.array([y]))[0]))
+        # On the window's prisms: the original heightfield.
+        raw = np.fromfile(BUILD_DIR / "terrain_height.bin", "<f4")[2:]
+        raw = raw.reshape(self.caster._rows, self.caster._cols)
+        known = ~np.isnan(self.caster._ground)
+        np.testing.assert_allclose(self.caster._ground[known], raw[known], atol=1e-3)
+        # A track target over the hole parks the target object (no NaN pose).
+        from jumper_sim.simulation import JumperSimulation
+
+        model = mujoco.MjModel.from_xml_path(str(ROBOT_MODEL))
+        JumperSimulation(model, mujoco.MjData(model), "lqr", track_target=(x, y))
+        position = model.geom("target_object").pos
+        self.assertTrue(np.isfinite(position).all())
+        self.assertLess(position[2], -50.0)
+
+    def test_cave_is_below_the_heightfield_except_its_shaft(self) -> None:
+        # The heightfield is solid from its base up: the cave must not reach
+        # into it, except the shaft under the window.
+        x0, x1, y0, y1 = self.caster._window
+        for tile in self.caster._cave_objects:
+            vertices = tile.vertices
+            under_window = (
+                (vertices[:, 0] > x0) & (vertices[:, 0] < x1)
+                & (vertices[:, 1] > y0) & (vertices[:, 1] < y1)
+            )
+            self.assertTrue((vertices[~under_window, 2] < self.caster._bottom).all())
 
 
 if __name__ == "__main__":

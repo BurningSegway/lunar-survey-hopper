@@ -9,6 +9,11 @@ build/terrain_height.bin
 build/cave.obj
 build/cave_shell.xml
 build/cave_ground.xml
+# Terrain include (convert_usd.py, or convert_cave.py --terrain with its files)
+build/terrain.xml
+build/terrain_cave.obj
+build/cave_map.obj
+build/terrain_height_*.bin
 build/Testing/
 # Model dumps saved by the MuJoCo viewer
 *.mjb

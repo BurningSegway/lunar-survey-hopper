@@ -42,7 +42,7 @@ class LidarPatternTests(unittest.TestCase):
         # Every 10th recorded direction: the pattern still advances in real time.
         np.testing.assert_allclose(tenth.directions(5, 3), LIVOX_MID360.directions(50, 21)[::10])
 
-@unittest.skipUnless(MODEL_PATH.is_file(), "needs the robot model")
+@unittest.skipUnless((MODEL_PATH.parent / "terrain.xml").is_file(), "needs the terrain (build/convert_terrain.py)")
 class SimulatedLidarTests(unittest.TestCase):
     def setUp(self) -> None:
         self.model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))

@@ -28,7 +28,7 @@ from .flight_phase import FlightPhase, FlightPhaseDetector, gravity_magnitude
 from .flight_reference import FlightReference, FlightReferenceConfig
 from .ground_contact import FREE_FALL_DELAY, GroundContactEstimator
 from .jump_aim import JumpAim
-from .ray_casting import LIDAR_SITE, TERRAIN_GEOM, HeightfieldRayCaster, MeshRayCaster
+from .ray_casting import LIDAR_SITE, TERRAIN_GEOM, HeightfieldRayCaster, MeshRayCaster, terrain_geom_ids
 from .landing_reference import (
     GroundMap,
     LandingPlane,
@@ -342,7 +342,9 @@ class JumperSimulation:
         if landing_reference and self.lidar is not None:
             self.landing_reference = LidarLandingReference(self.lidar.spec.range_sigma)
         self._robot_geoms = _robot_geom_mask(model, self.ids.root_joint)
-        self._terrain_geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, TERRAIN_GEOM)
+        # The ground: heightfield (pieces), skylight window and cave shell.
+        self._terrain_geoms = np.zeros(model.ngeom, bool)
+        self._terrain_geoms[terrain_geom_ids(model)] = True
         # Attitude control while the IMU estimate says airborne, wheel
         # momentum bleed-off otherwise (replaces the stationary-for-a-while
         # rest trigger). ``in_contact`` is the simulator's contact: ground
@@ -555,6 +557,9 @@ class JumperSimulation:
         dy = np.append(np.concatenate([r * np.sin(ring) for r in (0.5 * reach, reach)]), 0.0)
         heights = terrain.height(x + dx, y + dy)
         valid = np.isfinite(heights)
+        if not valid.any():  # e.g. over the skylight's hole: nothing to stand on
+            self.model.geom_pos[self._target_geom] = self._target_offset - (0.0, 0.0, TARGET_PARKED_DEPTH)
+            return
         if valid.sum() >= 3:
             a, b, base = np.linalg.lstsq(
                 np.column_stack([dx, dy, np.ones_like(dx)])[valid], heights[valid], rcond=None
@@ -636,8 +641,8 @@ class JumperSimulation:
         if not len(contacts):
             return False
         touching = (
-            (self._robot_geoms[contacts[:, 0]] & (contacts[:, 1] == self._terrain_geom))
-            | (self._robot_geoms[contacts[:, 1]] & (contacts[:, 0] == self._terrain_geom))
+            (self._robot_geoms[contacts[:, 0]] & self._terrain_geoms[contacts[:, 1]])
+            | (self._robot_geoms[contacts[:, 1]] & self._terrain_geoms[contacts[:, 0]])
         )
         return bool(np.any(touching))
 
@@ -842,7 +847,8 @@ class JumperSimulation:
         body = self.model.jnt_bodyid[self.ids.root_joint]
         x, y, z = (float(v) for v in self.data.xpos[body])
         ground = self._ground_height(x, y)
-        position = (x, y, ground if math.isfinite(ground) else z)
+        # Below the ground (in the lava tube): the robot's own height.
+        position = (x, y, ground if math.isfinite(ground) and ground <= z else z)
         try:
             self.target_scan.add_touchdown(position)
         except OSError as error:
