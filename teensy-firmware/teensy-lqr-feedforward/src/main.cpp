@@ -9,44 +9,45 @@
 
 #include "telemetry.h"
 
+/* Open-loop feedforward test firmware ------------------------------------------
+ * No feedback control. When the robot is detected to be in freefall, a fixed
+ * torque profile (FF_PROFILE, 1 s long) is played on all three reaction wheels.
+ * Torque stops when the profile ends or when landing is detected, whichever
+ * comes first. The telemetry (commanded torque, profile time, attitude, body
+ * rates, wheel speeds) is meant for comparing the response with the model.
+ */
+
 /* Telemetry channels ----------------------------------------------------------
  * Switchable at runtime from the web dashboard (or a serial monitor, see
  * telemetry.h). The 'enabled' column is the default after boot.
  * To add a print: add an enum entry + table row (same order), then print it in
  * the telemetry block at the end of loop().
+ * For model comparison a faster print rate helps: "tlm rate 10".
  */
 enum TelemetryChannelId : size_t {
   TLM_IMU_AGE,
-  TLM_LQR_TORQUE,
-  TLM_LQR_STATE,
+  TLM_FF_TORQUE,
   TLM_FLIGHT,
   TLM_EULER,
   TLM_QUAT,
-  TLM_QUAT_REF,
   TLM_ACCEL,
   TLM_GYRO,
   TLM_BUS_VOLTAGE,
   TLM_WHEELS,
-  TLM_BURN,
-  TLM_BALLISTIC,
   TLM_COUNT
 };
 
 TelemetryChannel telemetryChannels[] = {
   // name           variables                                                   enabled
-  { "imu_age",      "QuatAgeMs GyroAgeMs",                                      false  },
-  { "lqr_torque",   "LQR-tau-x LQR-tau-y LQR-tau-z",                            true  },
-  { "lqr_state",    "qe-x qe-y qe-z omega-x omega-y omega-z",                   false },
+  { "imu_age",      "QuatAgeMs GyroAgeMs",                                      false },
+  { "ff_torque",    "FF-tau-x FF-tau-y FF-tau-z FF-t FF-active",                true  },
   { "flight",       "AccelerationMagnitude Airborne",                           true  },
   { "euler",        "Roll Pitch Yaw",                                           false },
-  { "quat",         "q-w q-x q-y q-z",                                          false },
-  { "quat_ref",     "qref-w qref-x qref-y qref-z",                              false },
-  { "accel",       "AccelX AccelY AccelZ",                                     false },
+  { "quat",         "q-w q-x q-y q-z",                                          true  },
+  { "accel",        "AccelX AccelY AccelZ",                                     false },
   { "gyro",         "GyroX GyroY GyroZ",                                        true  },
   { "bus_voltage",  "BusVoltage",                                               false },
-  { "wheels",       "odrv0-pos odrv0-vel odrv1-pos odrv1-vel odrv2-pos odrv2-vel", false },
-  { "burn",         "AccLinE AccLinN AccLinU VelE VelN VelU PosE PosN PosU",    false },
-  { "ballistic",    "V0E V0N V0U V0Speed V0Elevation V0Heading ApexTime ApexHeight FlightTime Range LandE LandN PredE PredN PredU", false },
+  { "wheels",       "odrv0-pos odrv0-vel odrv1-pos odrv1-vel odrv2-pos odrv2-vel", true  },
 };
 static_assert(sizeof(telemetryChannels) / sizeof(telemetryChannels[0]) == TLM_COUNT,
               "telemetryChannels must have one row per TelemetryChannelId");
@@ -61,7 +62,7 @@ uint32_t pressure        = 0;       // in pascals
 float    euler_pry[3]    = { 0 };   // -180 to +180 degress
 float    acceleration[3] = { 0 };   // in m/s^2
 uint32_t lastAccelerationMs = 0;
-uint32_t lastAccelerationUs = 0;    // sample timestamp for the velocity integration (dt)
+uint32_t lastAccelerationUs = 0;
 uint32_t accelerationSampleCount = 0;
 
 // Attitude quaternion as delivered by the MTi: scalar-first {w, x, y, z}.
@@ -75,299 +76,132 @@ float    gyro_rad_s[3]   = { 0 };
 uint32_t lastGyroMs      = 0;
 bool     receivedGyro    = false;
 
+/* Flight detection ------------------------------------------------------------
+ *   WAITING_FOR_REST     |a| within REST_ACCEL_MIN..MAX for REST_ARM_MS
+ *                        (at boot and after every landing, so a bounce after
+ *                        touchdown cannot start a second profile)
+ *   WAITING_FOR_FREEFALL |a| <= FREEFALL_ACCEL_THRESHOLD for FREEFALL_DEBOUNCE_MS
+ *                        -> feedforward profile starts
+ *   FREEFALL             landing detection (same as the LQR firmware)
+ *                        -> torque off, back to WAITING_FOR_REST
+ */
 constexpr float GRAVITY_M_S2 = 9.81f;
-constexpr float LAUNCH_ACCEL_THRESHOLD_M_S2 = 1.25f * GRAVITY_M_S2;
-constexpr uint32_t LAUNCH_DEBOUNCE_MS = 150;
-constexpr float PROPULSION_END_ACCEL_THRESHOLD_M_S2 = 1.1f * GRAVITY_M_S2; //tjek når accleration falder, før hjul tænder
-constexpr float FLIGHT_ACCEL_THRESHOLD_M_S2 = 0.75f * GRAVITY_M_S2;
-constexpr uint32_t FLIGHT_DEBOUNCE_MS = 50;
+constexpr float REST_ACCEL_MIN_M_S2 = 0.85f * GRAVITY_M_S2;
+constexpr float REST_ACCEL_MAX_M_S2 = 1.15f * GRAVITY_M_S2;
+constexpr uint32_t REST_ARM_MS = 1000;
+constexpr float FREEFALL_ACCEL_THRESHOLD_M_S2 = 0.75f * GRAVITY_M_S2;
+constexpr uint32_t FREEFALL_DEBOUNCE_MS = 50;
 constexpr float LANDING_DECEL_THRESHOLD_M_S2 = GRAVITY_M_S2 / 1.25f;
 constexpr float LANDING_ACCEL_THRESHOLD_M_S2 = 1.75f * GRAVITY_M_S2;
 constexpr uint32_t LANDING_DEBOUNCE_MS = 30;
 constexpr uint32_t ACCELERATION_STALE_TIMEOUT_MS = 100;
 
 enum class FlightState {
-  WAITING_FOR_LAUNCH,
-  WAITING_FOR_PROPULSION_CUTOFF,
-  AIRBORNE_WAITING_FOR_FLIGHT,
-  AIRBORNE_LANDING_ARMED
+  WAITING_FOR_REST,
+  WAITING_FOR_FREEFALL,
+  FREEFALL
 };
 
-FlightState flightState = FlightState::WAITING_FOR_LAUNCH;
+FlightState flightState = FlightState::WAITING_FOR_REST;
 float accelerationMagnitude = 0.0f;
 
-void setAttitudeControlEnabled(bool enabled);
+void setFeedforwardActive(bool active);
 
-/* Trajectory estimate (Euler integration of acceleration) ---------------------
- * The MTi "Acceleration" output is the bias-compensated specific force in the
- * sensor frame (reads ~+g on the up axis at rest). Every sample is rotated into
- * the local ENU frame with the MTi attitude quaternion (sensor -> local) and
- * gravity is removed from the up axis, giving the linear acceleration a.
+/* Feedforward torque profile --------------------------------------------------
+ * Body-axis torques u = [tau_x, tau_y, tau_z] [Nm], same convention as the
+ * model (torque applied ON the wheel, positive about +body axis). They are
+ * mapped to the ODrives with ODRIVE_FOR_AXIS / WHEEL_TORQUE_SIGN below.
  *
- *   Forward Euler:  p[k] = p[k-1] + v[k-1] * dt[k]
- *                   v[k] = v[k-1] + a[k-1] * dt[k]
+ * t = 0 is the moment freefall is confirmed (FREEFALL_DEBOUNCE_MS after |a|
+ * first drops below the threshold). Between keyframes the torque is linearly
+ * interpolated; two keyframes at the same time make a step. After
+ * FF_PROFILE_DURATION_S the torque is zero.
  *
- * Integration only runs during the burn: origin p = 0 is the launch point,
- * it starts on the first above-threshold launch sample (including the step
- * from the previous sample, so the launch debounce loses nothing), and a
- * rejected candidate resets to rest.
- *
- * At propulsion cutoff p and v are latched (p_c, v0) and integration stops:
- * after cutoff only gravity acts (drag neglected), so the flight is fully
- * given by the drag-free ballistic arc
- *   p_pred(t) = p_c + v0 * t - [0, 0, g/2] * t^2,   t = time since cutoff
- * which is evaluated every IMU sample until landing (streamed on the
- * 'ballistic' channel; t is capped at the predicted flight time, so it stops
- * at the predicted landing point) and held afterwards until the next
- * confirmed launch.
- * v0 is also reported as speed, elevation above horizontal and compass
- * heading (0 = north, 90 = east).
+ * Current profile: constant step for the full 1 s, one value per axis:
+ * tau_x = +0.35 Nm, tau_y = -0.40 Nm, tau_z = +0.25 Nm. The wheels are
+ * still spinning when it ends (no torque brings them back).
  */
-constexpr float BALLISTIC_GRAVITY_M_S2 = GRAVITY_M_S2;  // g for the trajectory prediction
-constexpr float VELOCITY_MAX_DT_S      = 0.05f;          // larger sample gaps are not integrated
-
-float accel_lin_world[3]   = { 0 };   // linear acceleration, ENU [m/s^2]
-float velocity_world[3]    = { 0 };   // ENU [m/s]
-float position_world[3]    = { 0 };   // ENU [m], relative to the launch point
-bool  trajectoryIntegrating = false;
-
-float    prevAccelLinWorld[3]  = { 0 };
-uint32_t prevVelocitySampleUs  = 0;
-bool     hasPrevVelocitySample = false;
-
-// Latched at propulsion cutoff
-float    launch_velocity[3]   = { 0 };   // v0, ENU [m/s]
-float    launchSpeed          = 0.0f;    // |v0| [m/s]
-float    launchElevationDeg   = 0.0f;    // angle of v0 above horizontal [deg]
-float    launchHeadingDeg     = 0.0f;    // compass heading of v0, 0 = N, 90 = E [deg]
-float    cutoff_position[3]   = { 0 };   // p_c, ENU [m]
-uint32_t cutoffSampleUs       = 0;
-uint32_t cutoffSampleMs       = 0;
-bool     launchVelocityValid  = false;
-bool     ballisticActive      = false;   // cutoff -> landing: prediction is updated
-float    predicted_position[3] = { 0 };  // p_pred(t), ENU [m]
-float    ballisticApexTimeS    = 0.0f;   // time from cutoff to apex
-float    ballisticApexHeightM  = 0.0f;   // apex height above the launch point
-float    ballisticFlightTimeS  = 0.0f;   // time from cutoff back to launch height
-float    ballisticRangeM       = 0.0f;   // horizontal distance from launch point at that time
-float    ballisticLanding[2]   = { 0 };  // predicted landing point E, N [m]
-
-// Rotate a sensor-frame vector into the local (ENU) frame: out = R(q) * v,
-// q scalar-first {w, x, y, z}, sensor -> local (MTi convention).
-void rotateSensorToWorld(const float q[4], const float v[3], float out[3]) {
-  const float w = q[0], x = q[1], y = q[2], z = q[3];
-  out[0] = (1.0f - 2.0f * (y * y + z * z)) * v[0] + 2.0f * (x * y - w * z) * v[1] + 2.0f * (x * z + w * y) * v[2];
-  out[1] = 2.0f * (x * y + w * z) * v[0] + (1.0f - 2.0f * (x * x + z * z)) * v[1] + 2.0f * (y * z - w * x) * v[2];
-  out[2] = 2.0f * (x * z - w * y) * v[0] + 2.0f * (y * z + w * x) * v[1] + (1.0f - 2.0f * (x * x + y * y)) * v[2];
-}
-
-void resetTrajectoryEstimate() {
-  trajectoryIntegrating = false;
-  ballisticActive = false;
-  hasPrevVelocitySample = false;
-  for (size_t i = 0; i < 3; ++i) {
-    velocity_world[i] = 0.0f;
-    position_world[i] = 0.0f;
-    accel_lin_world[i] = 0.0f;
-    prevAccelLinWorld[i] = 0.0f;
-  }
-}
-
-// Rotates the newest sample to ENU, removes gravity and returns the time step
-// since the previous sample (0 if there is no usable previous sample).
-float measureLinearAcceleration(uint32_t sampleUs) {
-  rotateSensorToWorld(quaternion_wxyz, acceleration, accel_lin_world);
-  accel_lin_world[2] -= GRAVITY_M_S2;
-
-  float dt = 0.0f;
-  if (hasPrevVelocitySample) {
-    dt = (uint32_t)(sampleUs - prevVelocitySampleUs) * 1e-6f;
-    if (dt > VELOCITY_MAX_DT_S) dt = 0.0f;
-  }
-  return dt;
-}
-
-// One forward-Euler step using the previous sample's velocity / acceleration.
-void eulerStepTrajectory(float dt) {
-  for (size_t i = 0; i < 3; ++i) {
-    position_world[i] += velocity_world[i] * dt;
-    velocity_world[i] += prevAccelLinWorld[i] * dt;
-  }
-}
-
-// Launch candidate: start from rest at the origin. The previous hop's
-// ballistic result (launchVelocityValid) stays valid until the launch is
-// confirmed, so a touchdown shock that only looks like a launch for a few
-// samples does not wipe it.
-void beginTrajectory(float dt) {
-  trajectoryIntegrating = true;
-  ballisticActive = false;
-  for (size_t i = 0; i < 3; ++i) {
-    velocity_world[i] = 0.0f;
-    position_world[i] = 0.0f;
-  }
-  eulerStepTrajectory(dt);
-}
-
-// Called at the end of every processed sample.
-void finishTrajectorySample(uint32_t sampleUs) {
-  for (size_t i = 0; i < 3; ++i) {
-    prevAccelLinWorld[i] = accel_lin_world[i];
-  }
-  prevVelocitySampleUs = sampleUs;
-  hasPrevVelocitySample = true;
-}
-
-void updatePredictedPosition(uint32_t sampleUs) {
-  float t = (uint32_t)(sampleUs - cutoffSampleUs) * 1e-6f;
-  // Stop at the predicted landing point instead of continuing below ground
-  // when the real touchdown is detected later than predicted.
-  if (ballisticFlightTimeS > 0.0f && t > ballisticFlightTimeS) t = ballisticFlightTimeS;
-  for (size_t i = 0; i < 3; ++i) {
-    predicted_position[i] = cutoff_position[i] + launch_velocity[i] * t;
-  }
-  predicted_position[2] -= 0.5f * BALLISTIC_GRAVITY_M_S2 * t * t;
-}
-
-// Propulsion cutoff: latch p_c / v0, stop integrating and predict the
-// drag-free ballistic arc.
-void latchLaunchVelocityAndPredict(uint32_t sampleUs, uint32_t sampleMs) {
-  for (size_t i = 0; i < 3; ++i) {
-    launch_velocity[i] = velocity_world[i];
-    cutoff_position[i] = position_world[i];
-  }
-  cutoffSampleUs = sampleUs;
-  cutoffSampleMs = sampleMs;
-  trajectoryIntegrating = false;
-  launchVelocityValid = true;
-  ballisticActive = true;
-  updatePredictedPosition(sampleUs);
-
-  const float g = BALLISTIC_GRAVITY_M_S2;
-  const float vUp = launch_velocity[2];
-  const float h0 = cutoff_position[2];
-  const float vHorizontal = sqrtf(launch_velocity[0] * launch_velocity[0] +
-                                  launch_velocity[1] * launch_velocity[1]);
-
-  launchSpeed        = sqrtf(vHorizontal * vHorizontal + vUp * vUp);
-  launchElevationDeg = atan2f(vUp, vHorizontal) * (180.0f / PI);
-  launchHeadingDeg   = atan2f(launch_velocity[0], launch_velocity[1]) * (180.0f / PI);
-  if (launchHeadingDeg < 0.0f) launchHeadingDeg += 360.0f;
-
-  ballisticApexTimeS   = (vUp > 0.0f) ? vUp / g : 0.0f;
-  ballisticApexHeightM = h0 + ((vUp > 0.0f) ? vUp * vUp / (2.0f * g) : 0.0f);
-  // h0 + vUp*t - g/2 t^2 = 0  ->  positive root
-  const float disc = vUp * vUp + 2.0f * g * h0;
-  ballisticFlightTimeS = (disc > 0.0f) ? (vUp + sqrtf(disc)) / g : 0.0f;
-  if (ballisticFlightTimeS < 0.0f) ballisticFlightTimeS = 0.0f;
-  ballisticLanding[0] = cutoff_position[0] + launch_velocity[0] * ballisticFlightTimeS;
-  ballisticLanding[1] = cutoff_position[1] + launch_velocity[1] * ballisticFlightTimeS;
-  ballisticRangeM = sqrtf(ballisticLanding[0] * ballisticLanding[0] +
-                          ballisticLanding[1] * ballisticLanding[1]);
-
-  
-  Serial.print("Cutoff: v0 ENU [m/s] ");
-  Serial.print(launch_velocity[0], 3); Serial.print(' ');
-  Serial.print(launch_velocity[1], 3); Serial.print(' ');
-  Serial.print(launch_velocity[2], 3);
-  Serial.print(" (");
-  Serial.print(launchSpeed, 3); Serial.print(" m/s, elev ");
-  Serial.print(launchElevationDeg, 1); Serial.print(" deg, hdg ");
-  Serial.print(launchHeadingDeg, 1); Serial.print(" deg)");
-  Serial.print(", p ENU [m] ");
-  Serial.print(cutoff_position[0], 3); Serial.print(' ');
-  Serial.print(cutoff_position[1], 3); Serial.print(' ');
-  Serial.print(cutoff_position[2], 3);
-  Serial.print(" | predicted apex ");
-  Serial.print(ballisticApexHeightM, 3); Serial.print(" m @ ");
-  Serial.print(ballisticApexTimeS, 3); Serial.print(" s, flight ");
-  Serial.print(ballisticFlightTimeS, 3); Serial.print(" s, range ");
-  Serial.print(ballisticRangeM, 3); Serial.print(" m, landing EN [m] ");
-  Serial.print(ballisticLanding[0], 3); Serial.print(' ');
-  Serial.print(ballisticLanding[1], 3); Serial.println();
-}
-
-// Landing: freeze the prediction and compare the measured flight time
-// (cutoff -> first touchdown sample) with the predicted one.
-void endTrajectory(uint32_t touchdownMs) {
-  trajectoryIntegrating = false;
-  if (!ballisticActive) return;
-  ballisticActive = false;
-
-  Serial.print("Landing: flight time measured ");
-  Serial.print((uint32_t)(touchdownMs - cutoffSampleMs) * 1e-3f, 3);
-  Serial.print(" s, predicted ");
-  Serial.print(ballisticFlightTimeS, 3);
-  Serial.println(" s");
-}
-
-/* LQR attitude controller -----------------------------------------------------
- * Model (angular_momentum_tau.mlx, reduced 6-state system A6/B6):
- *   x = [q_e1, q_e2, q_e3, omega_x, omega_y, omega_z]
- *       q_e   = vector part of the attitude error quaternion (scalar-last model,
- *               equilibrium q = [0 0 0 1])
- *       omega = body angular rate [rad/s]
- *   u = [tau_x, tau_y, tau_z]  reaction wheel torques [Nm]
- *   u = K * x   with K = -lqr(A6, B6, Q, R)   (Bryson weights, rho = 0.1)
- *
- * Paste a new K straight from MATLAB here if you retune.
- */
-constexpr float LQR_K[3][6] = {
-  // q_e1        q_e2        q_e3        omega_x     omega_y     omega_z
-  { 11.8374307f, 0.0f,       0.0f,       1.73950634f, 0.0f,       0.0f        },  // tau_x
-  { 0.0f,        11.8374307f, 0.0f,      0.0f,       1.73954037f, 0.0f        },  // tau_y
-  { 0.0f,        0.0f,       11.8374307f, 0.0f,      0.0f,        1.74856749f },  // tau_z
+struct TorqueKeyframe {
+  float t_s;
+  float tau[3];   // tau_x, tau_y, tau_z [Nm]
 };
 
-// Bench-tuning multipliers on K (1.0 = MATLAB design).
-//   ANGLE scales the q_e columns (stiffness), RATE scales the omega columns
-//   (damping). Lowering both by the same factor keeps the shape but slows the
-//   loop (more tolerant of delay); damping ratio ~ RATE / sqrt(ANGLE).
-// Growing oscillations -> lower both. Overshoot but decaying -> raise RATE.
-constexpr float LQR_ANGLE_GAIN_SCALE = 1.0f;
-constexpr float LQR_RATE_GAIN_SCALE  = 1.0f;
+constexpr float FF_PROFILE_DURATION_S = 1.0f;
 
-// Max wheel torque used in the Bryson weighting (tau_max in MATLAB) [Nm].
+constexpr TorqueKeyframe FF_PROFILE[] = {
+  // t [s]    tau_x    tau_y    tau_z
+  { 0.00f, {  0.35f,  -0.40f,   0.25f } },
+  { 1.00f, {  0.35f,  -0.40f,   0.25f } },
+};
+constexpr size_t FF_PROFILE_LENGTH = sizeof(FF_PROFILE) / sizeof(FF_PROFILE[0]);
+
+// Hard torque limit per axis [Nm]; the profile is clamped to this.
 constexpr float TAU_MAX_NM = 0.49f;
 
-// Map model torque axes to ODrives (same mapping the PID used:
-// odrv0 = z, odrv1 = x, odrv2 = y), and the sign between the model's tau
-// (torque applied ON the wheel, positive about +body axis) and a positive
-// ODrive torque command.
+constexpr bool ffProfileIsValid() {
+  if (FF_PROFILE_LENGTH < 1 || FF_PROFILE[0].t_s != 0.0f) return false;
+  for (size_t k = 1; k < FF_PROFILE_LENGTH; ++k) {
+    if (FF_PROFILE[k].t_s < FF_PROFILE[k - 1].t_s) return false;
+  }
+  return FF_PROFILE[FF_PROFILE_LENGTH - 1].t_s <= FF_PROFILE_DURATION_S;
+}
+static_assert(ffProfileIsValid(),
+              "FF_PROFILE must start at t = 0, have non-decreasing times and end by FF_PROFILE_DURATION_S");
+
+// Torque command period (100 Hz).
+constexpr uint32_t FF_COMMAND_PERIOD_US = 10000;
+
+// Map model torque axes to ODrives (odrv0 = z, odrv1 = x, odrv2 = y), and the
+// sign between the model's tau and a positive ODrive torque command.
 //
 // The IMU frame is the robot body frame. The sign is the direction of each
 // wheel's positive ODrive rotation relative to that frame:
 //   +1 = along the POSITIVE body axis, -1 = along the NEGATIVE body axis.
 // Wheel mounting: x wheel -> -x, y wheel -> +y, z wheel -> -z.
-// z (-1) is verified on the bench: +1 ran away (wheel spun up and the cube
-// rotated with it = positive feedback). x/y follow from the mounting but are
-// not yet bench tested; a wrong sign shows up the same way (runaway).
 constexpr size_t TAU_X = 0, TAU_Y = 1, TAU_Z = 2;
 constexpr size_t ODRIVE_FOR_AXIS[3]   = { 1, 2, 0 };
 constexpr float  WHEEL_TORQUE_SIGN[3] = { -1.0f, 1.0f, -1.0f };
 
 // Per-axis enable {x, y, z}. Disabled axes get zero torque.
-constexpr bool   LQR_AXIS_ENABLED[3]  = { true, true, true };
+constexpr bool   FF_AXIS_ENABLED[3]   = { true, true, true };
 
-// IMU data older than this disables torque output.
-constexpr uint32_t ATTITUDE_STALE_TIMEOUT_MS = 50;
+bool     feedforwardActive  = false;   // profile is being played
+uint32_t feedforwardStartUs = 0;
+float    feedforwardTimeS   = 0.0f;    // profile time of the last command
+float    ff_torque[3]       = { 0 };   // commanded model-frame tau_x, tau_y, tau_z after clamping
+bool     forceTorqueCommand = false;   // send the first command right away
 
-// Reference attitude (scalar-first {w, x, y, z}). Captured when control is
-// enabled: level (roll = pitch = 0) at the current heading, so the controller
-// never has to swing through a large yaw error at engagement.
-float q_ref_wxyz[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+// Profile value at time t (linear interpolation, zero outside [0, duration)).
+void evaluateFeedforwardProfile(float t, float tau[3]) {
+  for (size_t axis = 0; axis < 3; ++axis) tau[axis] = 0.0f;
+  if (t < 0.0f || t >= FF_PROFILE_DURATION_S) return;
 
-float lqr_state[6]  = { 0 };
-float lqr_torque[3] = { 0 };   // model-frame tau_x, tau_y, tau_z after saturation
+  // First keyframe strictly after t; interpolate from the one before it.
+  for (size_t k = 1; k < FF_PROFILE_LENGTH; ++k) {
+    if (t < FF_PROFILE[k].t_s) {
+      const TorqueKeyframe& a = FF_PROFILE[k - 1];
+      const TorqueKeyframe& b = FF_PROFILE[k];
+      const float s = (t - a.t_s) / (b.t_s - a.t_s);   // b.t_s > t >= a.t_s
+      for (size_t axis = 0; axis < 3; ++axis) {
+        tau[axis] = a.tau[axis] + s * (b.tau[axis] - a.tau[axis]);
+      }
+      return;
+    }
+  }
+  // Past the last keyframe but inside the duration: hold the last value.
+  for (size_t axis = 0; axis < 3; ++axis) {
+    tau[axis] = FF_PROFILE[FF_PROFILE_LENGTH - 1].tau[axis];
+  }
+}
 
 void updateFlightState(uint32_t now) {
   static uint32_t processedSampleCount = 0;
   static float previousAccelerationMagnitude = 0.0f;
   static bool hasPreviousAccelerationSample = false;
-  static uint32_t launchCandidateSince = 0;
-  static bool launchCandidateActive = false;
-  static uint32_t flightCandidateSince = 0;
-  static bool flightCandidateActive = false;
+  static uint32_t restCandidateSince = 0;
+  static bool restCandidateActive = false;
+  static uint32_t freefallCandidateSince = 0;
+  static bool freefallCandidateActive = false;
   static uint32_t landingCandidateSince = 0;
   static bool landingCandidateActive = false;
   static bool landingDecelerationCandidateActive = false;
@@ -375,17 +209,17 @@ void updateFlightState(uint32_t now) {
   if (accelerationSampleCount == 0 ||
       (uint32_t)(now - lastAccelerationMs) > ACCELERATION_STALE_TIMEOUT_MS) {
     processedSampleCount = accelerationSampleCount;
-    launchCandidateActive = false;
     hasPreviousAccelerationSample = false;
-    resetTrajectoryEstimate();
+    restCandidateActive = false;
+    freefallCandidateActive = false;
 
-    if (flightState != FlightState::WAITING_FOR_LAUNCH) {
-      flightState = FlightState::WAITING_FOR_LAUNCH;
-      flightCandidateActive = false;
+    if (flightState != FlightState::WAITING_FOR_REST) {
+      const bool wasFreefall = flightState == FlightState::FREEFALL;
+      flightState = FlightState::WAITING_FOR_REST;
       landingCandidateActive = false;
       landingDecelerationCandidateActive = false;
-      setAttitudeControlEnabled(false);
-      Serial.println("IMU acceleration stale; attitude control disabled");
+      if (wasFreefall) setFeedforwardActive(false);
+      Serial.println("IMU acceleration stale; feedforward disarmed");
     }
     return;
   }
@@ -400,65 +234,45 @@ void updateFlightState(uint32_t now) {
       acceleration[1] * acceleration[1] +
       acceleration[2] * acceleration[2]);
   const uint32_t sampleMs = lastAccelerationMs;
-  const uint32_t sampleUs = lastAccelerationUs;
-
-  // Trajectory estimate: step with the previous sample first, so a state
-  // change on this sample sees the trajectory up to this sample.
-  const float dt = measureLinearAcceleration(sampleUs);
-  if (trajectoryIntegrating) {
-    eulerStepTrajectory(dt);
-  }
 
   switch (flightState) {
-    case FlightState::WAITING_FOR_LAUNCH:
-      if (accelerationMagnitude >= LAUNCH_ACCEL_THRESHOLD_M_S2) {
-        if (!launchCandidateActive) {
-          launchCandidateSince = sampleMs;
-          launchCandidateActive = true;
-          // Start integrating from rest at the origin, including the step
-          // from the last pre-threshold sample to this one.
-          beginTrajectory(dt);
-        } else if ((uint32_t)(sampleMs - launchCandidateSince) >=
-                   LAUNCH_DEBOUNCE_MS) {
-          flightState = FlightState::WAITING_FOR_PROPULSION_CUTOFF;
-          launchCandidateActive = false;
-          launchVelocityValid = false;   // new hop confirmed: drop the previous result
+    case FlightState::WAITING_FOR_REST:
+      if (accelerationMagnitude >= REST_ACCEL_MIN_M_S2 &&
+          accelerationMagnitude <= REST_ACCEL_MAX_M_S2) {
+        if (!restCandidateActive) {
+          restCandidateSince = sampleMs;
+          restCandidateActive = true;
+        } else if ((uint32_t)(sampleMs - restCandidateSince) >= REST_ARM_MS) {
+          flightState = FlightState::WAITING_FOR_FREEFALL;
+          restCandidateActive = false;
+          freefallCandidateActive = false;
+          Serial.println("At rest; armed, waiting for freefall");
         }
       } else {
-        // Candidate rejected (or never started): back to rest.
-        if (launchCandidateActive) {
-          resetTrajectoryEstimate();
-        }
-        launchCandidateActive = false;
+        restCandidateActive = false;
       }
       break;
 
-    case FlightState::WAITING_FOR_PROPULSION_CUTOFF:
-      if (accelerationMagnitude < PROPULSION_END_ACCEL_THRESHOLD_M_S2) {
-        flightState = FlightState::AIRBORNE_WAITING_FOR_FLIGHT;
-        flightCandidateActive = false;
-        latchLaunchVelocityAndPredict(sampleUs, sampleMs);
-        setAttitudeControlEnabled(true);
-        Serial.println("Propulsion ended; attitude control enabled");
-      }
-      break;
-
-    case FlightState::AIRBORNE_WAITING_FOR_FLIGHT:
-      if (accelerationMagnitude <= FLIGHT_ACCEL_THRESHOLD_M_S2) {
-        if (!flightCandidateActive) {
-          flightCandidateSince = sampleMs;
-          flightCandidateActive = true;
-        } else if ((uint32_t)(sampleMs - flightCandidateSince) >=
-                   FLIGHT_DEBOUNCE_MS) {
-          flightState = FlightState::AIRBORNE_LANDING_ARMED;
-          flightCandidateActive = false;
+    case FlightState::WAITING_FOR_FREEFALL:
+      if (accelerationMagnitude <= FREEFALL_ACCEL_THRESHOLD_M_S2) {
+        if (!freefallCandidateActive) {
+          freefallCandidateSince = sampleMs;
+          freefallCandidateActive = true;
+        } else if ((uint32_t)(sampleMs - freefallCandidateSince) >=
+                   FREEFALL_DEBOUNCE_MS) {
+          flightState = FlightState::FREEFALL;
+          freefallCandidateActive = false;
+          landingCandidateActive = false;
+          landingDecelerationCandidateActive = false;
+          setFeedforwardActive(true);
+          Serial.println("Freefall detected; feedforward profile started");
         }
       } else {
-        flightCandidateActive = false;
+        freefallCandidateActive = false;
       }
       break;
 
-    case FlightState::AIRBORNE_LANDING_ARMED:
+    case FlightState::FREEFALL:
       if (accelerationMagnitude >= LANDING_ACCEL_THRESHOLD_M_S2) {
         if (landingDecelerationCandidateActive) {
           landingCandidateActive = false;
@@ -469,22 +283,20 @@ void updateFlightState(uint32_t now) {
           landingCandidateActive = true;
         } else if ((uint32_t)(sampleMs - landingCandidateSince) >=
                    LANDING_DEBOUNCE_MS) {
-          flightState = FlightState::WAITING_FOR_LAUNCH;
+          flightState = FlightState::WAITING_FOR_REST;
           landingCandidateActive = false;
-          endTrajectory(landingCandidateSince);
-          setAttitudeControlEnabled(false);
-          Serial.println("Landing detected; attitude control disabled");
+          setFeedforwardActive(false);
+          Serial.println("Landing detected; feedforward stopped");
         }
       } else if (landingDecelerationCandidateActive &&
                  accelerationMagnitude <= LANDING_DECEL_THRESHOLD_M_S2) {
         if ((uint32_t)(sampleMs - landingCandidateSince) >=
             LANDING_DEBOUNCE_MS) {
-          flightState = FlightState::WAITING_FOR_LAUNCH;
+          flightState = FlightState::WAITING_FOR_REST;
           landingCandidateActive = false;
           landingDecelerationCandidateActive = false;
-          endTrajectory(landingCandidateSince);
-          setAttitudeControlEnabled(false);
-          Serial.println("Landing detected; attitude control disabled");
+          setFeedforwardActive(false);
+          Serial.println("Landing detected; feedforward stopped");
         }
       } else if (hasPreviousAccelerationSample &&
                  previousAccelerationMagnitude > GRAVITY_M_S2 &&
@@ -498,11 +310,6 @@ void updateFlightState(uint32_t now) {
       }
       break;
   }
-
-  if (ballisticActive) {
-    updatePredictedPosition(sampleUs);
-  }
-  finishTrajectorySample(sampleUs);
 
   previousAccelerationMagnitude = accelerationMagnitude;
   hasPreviousAccelerationSample = true;
@@ -566,78 +373,38 @@ void commandZeroTorque() {
   for (ODriveCAN* odrive : odrives) {
     odrive->setTorque(0.0f);
   }
-  for (float& tau : lqr_torque) {
+  for (float& tau : ff_torque) {
     tau = 0.0f;
   }
 }
 
-// Level reference at the current heading: q_ref = yaw-only rotation. Overvej om skal sættes til 0 i stedet for yaw
-void captureReferenceAttitude() {
-  const float w = quaternion_wxyz[0];
-  const float x = quaternion_wxyz[1];
-  const float y = quaternion_wxyz[2];
-  const float z = quaternion_wxyz[3];
-  const float yaw = atan2f(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
-  q_ref_wxyz[0] = cosf(0.5f * yaw);
-  q_ref_wxyz[1] = 0.0f;
-  q_ref_wxyz[2] = 0.0f;
-  q_ref_wxyz[3] = sinf(0.5f * yaw);
-}
-
-void setAttitudeControlEnabled(bool enabled) {
-  if (enabled) {
-    captureReferenceAttitude();
+void setFeedforwardActive(bool active) {
+  feedforwardActive = active;
+  if (active) {
+    feedforwardTimeS = 0.0f;
+    feedforwardStartUs = micros();
+    forceTorqueCommand = true;
   } else {
     commandZeroTorque();
   }
 }
 
-bool attitudeDataIsFresh(uint32_t now) {
-  return receivedQuaternion && receivedGyro &&
-         (uint32_t)(now - lastQuaternionMs) <= ATTITUDE_STALE_TIMEOUT_MS &&
-         (uint32_t)(now - lastGyroMs) <= ATTITUDE_STALE_TIMEOUT_MS;
-}
-
-// Builds the LQR state x = [q_e(vector), omega] from the latest IMU data.
-void updateLqrState() {
-  // Error quaternion q_e = conj(q_ref) * q  (Hamilton product, scalar-first).
-  const float rw = q_ref_wxyz[0], rx = -q_ref_wxyz[1], ry = -q_ref_wxyz[2], rz = -q_ref_wxyz[3];
-  const float qw = quaternion_wxyz[0], qx = quaternion_wxyz[1], qy = quaternion_wxyz[2], qz = quaternion_wxyz[3];
-
-  float ew = rw * qw - rx * qx - ry * qy - rz * qz;
-  float ex = rw * qx + rx * qw + ry * qz - rz * qy;
-  float ey = rw * qy - rx * qz + ry * qw + rz * qx;
-  float ez = rw * qz + rx * qy - ry * qx + rz * qw;
-
-  // q and -q are the same attitude; pick the short way around (scalar >= 0),
-  // which matches the model's equilibrium q_4 = +1.
-  if (ew < 0.0f) {
-    ew = -ew; ex = -ex; ey = -ey; ez = -ez;
+// Plays the profile at the current time and sends it to the wheels.
+// Ends the profile (zero torque) once t passes FF_PROFILE_DURATION_S.
+void runFeedforward() {
+  feedforwardTimeS = (uint32_t)(micros() - feedforwardStartUs) * 1e-6f;
+  if (feedforwardTimeS >= FF_PROFILE_DURATION_S) {
+    feedforwardActive = false;
+    commandZeroTorque();
+    Serial.println("Feedforward profile finished");
+    return;
   }
 
-  lqr_state[0] = ex;
-  lqr_state[1] = ey;
-  lqr_state[2] = ez;
-  lqr_state[3] = gyro_rad_s[0];
-  lqr_state[4] = gyro_rad_s[1];
-  lqr_state[5] = gyro_rad_s[2];
-}
-
-// u = K * x, saturated to +-TAU_MAX_NM, then sent to the wheels.
-void runLqrController() {
-  updateLqrState();
-
+  float tau[3];
+  evaluateFeedforwardProfile(feedforwardTimeS, tau);
   for (size_t axis = 0; axis < 3; ++axis) {
-    float tau = 0.0f;
-    for (size_t j = 0; j < 6 && LQR_AXIS_ENABLED[axis]; ++j) {
-      const float scale = (j < 3) ? LQR_ANGLE_GAIN_SCALE : LQR_RATE_GAIN_SCALE;
-      tau += scale * LQR_K[axis][j] * lqr_state[j];
-    }
-    lqr_torque[axis] = constrain(tau, -TAU_MAX_NM, TAU_MAX_NM);
-  }
-
-  for (size_t axis = 0; axis < 3; ++axis) {
-    odrives[ODRIVE_FOR_AXIS[axis]]->setTorque(WHEEL_TORQUE_SIGN[axis] * lqr_torque[axis]);
+    ff_torque[axis] = FF_AXIS_ENABLED[axis] ? constrain(tau[axis], -TAU_MAX_NM, TAU_MAX_NM) : 0.0f;
+    odrives[ODRIVE_FOR_AXIS[axis]]->setTorque(WHEEL_TORQUE_SIGN[axis] * ff_torque[axis]);
   }
 }
 
@@ -796,7 +563,7 @@ void setup() {
 
   Serial.println("found ODrives");
 
-  // Passthrough (no ramp): the LQR model assumes the commanded torque is
+  // Passthrough (no ramp): the model assumes the commanded torque is
   // applied instantly, and a ramp adds unmodelled lag. For ramped torque use
   // INPUT_MODE_TORQUE_RAMP + controller.config.torque_ramp_rate on the ODrive.
   Serial.println("Setting torque control mode (passthrough)...");
@@ -880,30 +647,18 @@ void loop() {
   // Telemetry on/off commands from the dashboard / serial monitor (non-blocking)
   telemetry.poll(Serial);
 
-  static uint32_t lastTorqueCommandMs = 0;
-  uint32_t now = millis();
+  // 100 Hz torque commands. The first command of a profile is sent right
+  // away instead of waiting for the next period.
+  static uint32_t lastTorqueCommandUs = 0;
+  const uint32_t nowUs = micros();
+  if (forceTorqueCommand ||
+      (uint32_t)(nowUs - lastTorqueCommandUs) >= FF_COMMAND_PERIOD_US) {
+    lastTorqueCommandUs = nowUs;
+    forceTorqueCommand = false;
 
-  //100 hz LQR control loop
-  if ((uint32_t)(now - lastTorqueCommandMs) >= 10) {
-    lastTorqueCommandMs = now;
-
-    // WAITING_FOR_PROPULSION_CUTOFF: control not yet enabled (no reference
-    // captured), so only the two airborne states drive the wheels.
-    const bool controlActive =
-        flightState == FlightState::AIRBORNE_WAITING_FOR_FLIGHT ||
-        flightState == FlightState::AIRBORNE_LANDING_ARMED;
-
-    static bool staleAttitudeReported = false;
-    const bool attitudeFresh = attitudeDataIsFresh(now);
-
-    if (controlActive && attitudeFresh) {
-      staleAttitudeReported = false;
-      runLqrController();
+    if (feedforwardActive) {
+      runFeedforward();
     } else {
-      if (controlActive && !staleAttitudeReported) {
-        Serial.println("WARNING: quaternion / rate-of-turn data stale; wheels at zero torque");
-        staleAttitudeReported = true;
-      }
       commandZeroTorque();
     }
   }
@@ -919,24 +674,19 @@ void loop() {
       Telemetry::value(Serial, "QuatAgeMs", receivedQuaternion ? (long)(nowPrint - lastQuaternionMs) : -1L);
       Telemetry::value(Serial, "GyroAgeMs", receivedGyro ? (long)(nowPrint - lastGyroMs) : -1L);
     }
-    if (telemetry.on(TLM_LQR_TORQUE)) {
-      Telemetry::value(Serial, "LQR-tau-x", lqr_torque[TAU_X]);
-      Telemetry::value(Serial, "LQR-tau-y", lqr_torque[TAU_Y]);
-      Telemetry::value(Serial, "LQR-tau-z", lqr_torque[TAU_Z]);
-    }
-    if (telemetry.on(TLM_LQR_STATE)) {
-      Telemetry::value(Serial, "qe-x", lqr_state[0]);
-      Telemetry::value(Serial, "qe-y", lqr_state[1]);
-      Telemetry::value(Serial, "qe-z", lqr_state[2]);
-      Telemetry::value(Serial, "omega-x", lqr_state[3]);
-      Telemetry::value(Serial, "omega-y", lqr_state[4]);
-      Telemetry::value(Serial, "omega-z", lqr_state[5]);
+    if (telemetry.on(TLM_FF_TORQUE)) {
+      // Commanded model-frame torque (after clamping) and profile time
+      // since freefall was confirmed. FF-t holds its last value after the
+      // profile ends or is cut short by landing; FF-active says which.
+      Telemetry::value(Serial, "FF-tau-x", ff_torque[TAU_X]);
+      Telemetry::value(Serial, "FF-tau-y", ff_torque[TAU_Y]);
+      Telemetry::value(Serial, "FF-tau-z", ff_torque[TAU_Z]);
+      Telemetry::value(Serial, "FF-t", feedforwardTimeS, 3);
+      Telemetry::value(Serial, "FF-active", feedforwardActive ? 1L : 0L);
     }
     if (telemetry.on(TLM_FLIGHT)) {
       Telemetry::value(Serial, "AccelerationMagnitude", accelerationMagnitude, 2);
-      Telemetry::value(Serial, "Airborne",
-                       (flightState == FlightState::AIRBORNE_WAITING_FOR_FLIGHT ||
-                        flightState == FlightState::AIRBORNE_LANDING_ARMED) ? 1L : 0L);
+      Telemetry::value(Serial, "Airborne", flightState == FlightState::FREEFALL ? 1L : 0L);
     }
     if (telemetry.on(TLM_EULER)) {
       Telemetry::value(Serial, "Roll", euler_pry[0], 2);
@@ -949,18 +699,12 @@ void loop() {
       Telemetry::value(Serial, "q-y", quaternion_wxyz[2], 5);
       Telemetry::value(Serial, "q-z", quaternion_wxyz[3], 5);
     }
-    if (telemetry.on(TLM_QUAT_REF)) {  // LQR reference attitude, scalar-first, same frame as q
-      Telemetry::value(Serial, "qref-w", q_ref_wxyz[0], 5);
-      Telemetry::value(Serial, "qref-x", q_ref_wxyz[1], 5);
-      Telemetry::value(Serial, "qref-y", q_ref_wxyz[2], 5);
-      Telemetry::value(Serial, "qref-z", q_ref_wxyz[3], 5);
-    }
     if (telemetry.on(TLM_ACCEL)) {
       Telemetry::value(Serial, "AccelX", acceleration[0], 2);
       Telemetry::value(Serial, "AccelY", acceleration[1], 2);
       Telemetry::value(Serial, "AccelZ", acceleration[2], 2);
     }
-    if (telemetry.on(TLM_GYRO)) {  // body angular rates [rad/s], straight from the IMU (independent of LQR)
+    if (telemetry.on(TLM_GYRO)) {  // body angular rates [rad/s], straight from the IMU
       Telemetry::value(Serial, "GyroX", gyro_rad_s[0]);
       Telemetry::value(Serial, "GyroY", gyro_rad_s[1]);
       Telemetry::value(Serial, "GyroZ", gyro_rad_s[2]);
@@ -977,35 +721,6 @@ void loop() {
         Telemetry::value(Serial, velNames[i], odrive_user_data[i]->last_feedback.Vel_Estimate);
       }
     }
-    if (telemetry.on(TLM_BURN)) {  // integrated during the burn, ENU, origin = launch point
-      Telemetry::value(Serial, "AccLinE", accel_lin_world[0], 2);
-      Telemetry::value(Serial, "AccLinN", accel_lin_world[1], 2);
-      Telemetry::value(Serial, "AccLinU", accel_lin_world[2], 2);
-      Telemetry::value(Serial, "VelE", velocity_world[0], 3);
-      Telemetry::value(Serial, "VelN", velocity_world[1], 3);
-      Telemetry::value(Serial, "VelU", velocity_world[2], 3);
-      Telemetry::value(Serial, "PosE", position_world[0], 3);
-      Telemetry::value(Serial, "PosN", position_world[1], 3);
-      Telemetry::value(Serial, "PosU", position_world[2], 3);
-    }
-    if (telemetry.on(TLM_BALLISTIC) && launchVelocityValid) {
-      Telemetry::value(Serial, "V0E", launch_velocity[0], 3);
-      Telemetry::value(Serial, "V0N", launch_velocity[1], 3);
-      Telemetry::value(Serial, "V0U", launch_velocity[2], 3);
-      Telemetry::value(Serial, "V0Speed", launchSpeed, 3);
-      Telemetry::value(Serial, "V0Elevation", launchElevationDeg, 1);
-      Telemetry::value(Serial, "V0Heading", launchHeadingDeg, 1);
-      Telemetry::value(Serial, "ApexTime", ballisticApexTimeS, 3);
-      Telemetry::value(Serial, "ApexHeight", ballisticApexHeightM, 3);
-      Telemetry::value(Serial, "FlightTime", ballisticFlightTimeS, 3);
-      Telemetry::value(Serial, "Range", ballisticRangeM, 3);
-      Telemetry::value(Serial, "LandE", ballisticLanding[0], 3);
-      Telemetry::value(Serial, "LandN", ballisticLanding[1], 3);
-      // Estimated trajectory p_pred(t), ENU, origin = launch point
-      Telemetry::value(Serial, "PredE", predicted_position[0], 3);
-      Telemetry::value(Serial, "PredN", predicted_position[1], 3);
-      Telemetry::value(Serial, "PredU", predicted_position[2], 3);
-    }
   }
 }
 
@@ -1017,7 +732,7 @@ void imu_callback( XsensEventFlag_t event, XsensEventData_t *mtdata )
         case XSENS_EVT_QUATERNION:
             if( mtdata->type == XSENS_EVT_TYPE_FLOAT4 )
             {
-                // Keep the raw quaternion (scalar-first w, x, y, z) for the LQR
+                // Keep the raw quaternion (scalar-first w, x, y, z) for telemetry
                 quaternion_wxyz[0] = mtdata->data.f4x4[0];
                 quaternion_wxyz[1] = mtdata->data.f4x4[1];
                 quaternion_wxyz[2] = mtdata->data.f4x4[2];

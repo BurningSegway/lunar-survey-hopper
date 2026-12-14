@@ -63,6 +63,7 @@ Examples
   python plot_telemetry.py telemetry.csv --hop 1 --save plots   # write PNGs instead of opening windows
   python plot_telemetry.py test.csv --figs tracking            # attitude vs reference + tracking error only
   python plot_telemetry.py test.csv --figs tracking --axes yaw
+  python plot_telemetry.py ff.csv --figs feedforward --run 2  # feedforward firmware: torque profile run 2
 
 Needs numpy and matplotlib:  pip install numpy matplotlib
 """
@@ -244,6 +245,62 @@ class Hop:
     def t_end(self):
         ft = self.flight_time if np.isfinite(self.flight_time) else 1.0
         return self.t_cutoff + ft
+
+
+@dataclass
+class FFRun:
+    """One play of the feedforward torque profile (teensy-lqr-feedforward firmware)."""
+    index: int
+    t_start: float      # profile t = 0 (freefall confirmed), from t - FF-t while active
+    t_stop: float       # first FF-active = 0 sample after the start
+    t_land: float       # Airborne 1 -> 0 after the start (nan if not recorded)
+    completed: bool     # profile ran to its end (False: cut short by landing / stale IMU)
+
+
+def nearest(s: Series, name: str, t: np.ndarray) -> np.ndarray:
+    """Value of series `name` at the sample nearest in time to each t (lines of one print block
+    can carry slightly different host timestamps, so exact matching is not used)."""
+    ts, v = s[name]
+    k = np.clip(np.searchsorted(ts, t), 1, len(ts) - 1)
+    k -= (t - ts[k - 1]) < (ts[k] - t)
+    return v[k]
+
+
+def find_ff_runs(s: Series) -> list[FFRun]:
+    if "FF-active" not in s or "FF-t" not in s or len(s["FF-t"][0]) < 2:
+        return []
+    ta, a = s["FF-active"]
+    on = a >= 0.5
+    rises = np.flatnonzero(on & ~np.concatenate([[False], on[:-1]]))
+    runs = []
+    for k in rises:
+        off = np.flatnonzero(~on[k:])
+        j = k + off[0] if len(off) else len(ta)
+        t_act = ta[k:j]
+        t_start = float(np.median(t_act - nearest(s, "FF-t", t_act)))
+        t_stop = float(ta[j]) if j < len(ta) else float(ta[-1])
+        completed = j < len(ta) and float(nearest(s, "FF-t", ta[j:j + 1])[0]) >= 0.999
+        t_land = np.nan
+        if "Airborne" in s:
+            tb, b = s["Airborne"]
+            fall = np.flatnonzero((tb > t_start) & (b < 0.5))
+            if len(fall):
+                t_land = float(tb[fall[0]])
+        runs.append(FFRun(len(runs) + 1, t_start, t_stop, t_land, completed))
+    return runs
+
+
+def add_euler_columns(s: Series):
+    """Roll/Pitch/Yaw [deg] from q-w..q-z when the firmware did not print the euler channel."""
+    if "Roll" in s:
+        return
+    if any(n not in s or not len(s[n][0]) for n in ("q-w", "q-x", "q-y", "q-z")):
+        return
+    tq = s["q-w"][0]
+    Q = np.column_stack([s["q-w"][1]] + [nearest(s, n, tq) for n in ("q-x", "q-y", "q-z")])
+    e = q_to_euler_deg(qnorm(Q))
+    for i, n in enumerate(["Roll", "Pitch", "Yaw"]):
+        s[n] = (tq, e[:, i])
 
 
 def find_hops(s: Series) -> list[Hop]:
@@ -844,14 +901,46 @@ def mark_control(fig, tr, hops, t0, t1):
     fig.axes[0].legend(loc="upper left", fontsize=8, ncol=4, framealpha=0.7)
 
 
-FIGURES = ["tracking", "tracking-all", "position", "velocity", "attitude", "reference", "qe", "trajectory"]
+FIGURES = ["feedforward", "tracking", "tracking-all", "position", "velocity", "attitude", "reference", "qe",
+           "trajectory"]
 
 
-def overview(plt, s, hops, t0, t1, tag, which=None, axes=None):
+def fig_feedforward(plt, s, runs, t0, t1, title):
+    """Open-loop response: commanded torque, body rate, wheel speed and attitude, one colour per
+    body axis; the profile span shaded green, freefall until landing grey."""
+    col = {"x": "C0", "y": "C3", "z": "C4"}
+    rows = [("torque", [(f"FF-tau-{a}", "est", col[a]) for a in "xyz"],
+             {"unit": "[Nm]", "hlines": [TAU_MAX_NM, -TAU_MAX_NM], "hline_label": f"limit ±{TAU_MAX_NM:g} Nm"})]
+    if any(f"BodyRate{a.upper()}" in s for a in "xyz"):
+        rows.append(("body rate", [(f"BodyRate{a.upper()}", "est", col[a]) for a in "xyz"], {"unit": "[deg/s]"}))
+    if any(f"Wheel{a.upper()}" in s for a in "xyz"):
+        rows.append(("wheel speed", [(f"Wheel{a.upper()}", "est", col[a]) for a in "xyz"], {"unit": "[rpm]"}))
+    if "Roll" in s:
+        rows.append(("attitude", [(n, "est", col[a]) for n, a in zip(["Roll", "Pitch", "Yaw"], "xyz")],
+                     {"unit": "[deg]"}))
+    fig = fig_triplet(plt, s, rows, "", t0, t1, [], title)
+    for i, ax in enumerate(fig.axes):
+        for j, r in enumerate(runs):
+            if r.t_stop < t0 or r.t_start > t1:
+                continue
+            ax.axvspan(r.t_start, r.t_stop, color="C2", alpha=0.12, lw=0,
+                       label="profile" if i == 0 and j == 0 else None)
+            if np.isfinite(r.t_land):
+                ax.axvspan(r.t_stop, r.t_land, color="C7", alpha=0.10, lw=0,
+                           label="freefall, no torque" if i == 0 and j == 0 and r.t_land > r.t_stop else None)
+                ax.axvline(r.t_land, color="0.4", lw=0.8, ls=":")
+    fig.axes[0].legend(loc="upper left", fontsize=8, ncol=5, framealpha=0.7)
+    return fig
+
+
+def overview(plt, s, hops, t0, t1, tag, which=None, axes=None, runs=()):
     """The standard figures; which: names from FIGURES to draw (None = all that have data)."""
     want = (lambda n: True) if not which else (lambda n: n in which)
     rpy = ["Roll", "Pitch", "Yaw"]
     figs = []
+    if want("feedforward") and any(f"FF-tau-{a}" in s for a in "xyz"):
+        figs.append(("feedforward", fig_feedforward(plt, s, runs, t0, t1,
+                                                    f"Feedforward torque profile, open-loop response{tag}")))
     if want("tracking") and "RefRoll" in s:
         axes = axes or controlled_axes(s)
         tr = s["RefYaw"][0]
@@ -928,6 +1017,8 @@ def main(argv=None):
     ap.add_argument("-c", "--cols", action="append", metavar="A,B,...",
                     help="one subplot with these columns overlaid (wildcards allowed, e.g. 'Vicon*'); repeat for more subplots")
     ap.add_argument("--list", action="store_true", help="list the columns and hops, then exit")
+    ap.add_argument("--run", type=int, metavar="N",
+                    help="feedforward firmware: show profile run N (default 1); t = 0 at its start")
     ap.add_argument("--hop", type=int, help="only show hop N (1-based, see --list)")
     ap.add_argument("--t0", type=float, help="start time [s since file start]")
     ap.add_argument("--t1", type=float, help="end time [s since file start]")
@@ -937,7 +1028,7 @@ def main(argv=None):
     ap.add_argument("--tau-max", type=float, default=0.49, metavar="NM",
                     help="torque limit drawn on the torque plots (firmware TAU_MAX_NM, default 0.49)")
     ap.add_argument("--pad", type=float, default=0.0, metavar="S",
-                    help="with the reference window: also show S seconds before and after it")
+                    help="with the reference / feedforward run window: also show S seconds before and after it")
     ap.add_argument("--trim-end", type=float, default=0.0, metavar="S",
                     help="with the reference window: end it S seconds earlier (e.g. control still on after landing)")
     ap.add_argument("--from-launch", action="store_true",
@@ -977,6 +1068,9 @@ def main(argv=None):
     add_qe_columns(s)
     add_body_rate_columns(s)
     add_wheel_columns(s)
+    runs = find_ff_runs(s)
+    if runs:
+        add_euler_columns(s)   # attitude row from q when the euler channel was off
 
     # Time axis: t = 0 where the reference starts (controller engaged), unless --file-time
     ref_span = None
@@ -993,6 +1087,25 @@ def main(argv=None):
         print(f"t = 0 at the reference start ({shift:.2f} s into the file); --file-time to use file time",
               file=sys.stderr)
 
+    # Feedforward firmware: t = 0 at the start of the selected profile run
+    run = None
+    if runs:
+        n = args.run or 1
+        if not 1 <= n <= len(runs):
+            sys.exit(f"no run {n}; there are {len(runs)} (see --list)")
+        run = runs[n - 1]
+        if not args.file_time and ref_span is None:
+            shift = run.t_start
+            s = {k: (t - shift, v) for k, (t, v) in s.items()}
+            for r in runs:
+                r.t_start -= shift
+                r.t_stop -= shift
+                r.t_land -= shift
+            print(f"t = 0 at the start of feedforward run {n} ({shift:.2f} s into the file); "
+                  f"--file-time to use file time", file=sys.stderr)
+    elif args.run is not None:
+        sys.exit("no feedforward runs in this file (needs FF-active and FF-t)")
+
     if args.list:
         print(f"{args.csv}  (t = 0 at unix time {t_first:.3f})\n")
         print(f"{'column':24s} {'samples':>8s} {'from':>9s} {'to':>9s} {'min':>10s} {'max':>10s}")
@@ -1005,6 +1118,12 @@ def main(argv=None):
         print("\nhops:" if hops else "\nno hops found (needs PosE/N/U and Airborne)")
         for h in hops:
             print(f"  {h.index}: launch {h.t_launch:8.2f} s  cutoff {h.t_cutoff:8.2f} s  flight {h.flight_time:.3f} s")
+        if runs:
+            print("\nfeedforward runs:")
+            for r in runs:
+                land = f"landing {r.t_land:8.2f} s" if np.isfinite(r.t_land) else "no landing recorded"
+                print(f"  {r.index}: start {r.t_start:8.2f} s  torque off {r.t_stop:8.2f} s  {land}  "
+                      f"{'complete' if r.completed else 'cut short'}")
         if aligns:
             print("\nVicon alignment:")
             for a in aligns:
@@ -1020,6 +1139,11 @@ def main(argv=None):
         t0, t1 = h.t_launch - 1.0, h.t_end + 1.5
         tag = f" - hop {h.index}"
         hops_shown = [h]
+    elif run is not None and ref_span is None:
+        end = max(run.t_stop, run.t_land) if np.isfinite(run.t_land) else run.t_stop
+        t0, t1 = run.t_start - 0.5 - args.pad, end + 1.0 + args.pad
+        tag = f" - run {run.index}" if len(runs) > 1 else ""
+        hops_shown = hops
     elif ref_span is not None:
         t0, t1 = ref_span[0] - args.pad, ref_span[1] + args.pad - args.trim_end   # reference window
         if args.from_launch:                                      # start where the propulsion starts
@@ -1064,7 +1188,7 @@ def main(argv=None):
         axes = [a.strip().capitalize() for a in args.axes.split(",")] if args.axes else None
         if axes and any(a not in ("Roll", "Pitch", "Yaw") for a in axes):
             sys.exit("--axes takes roll, pitch and/or yaw")
-        figs = overview(plt, s, hops_shown, t0, t1, tag, which, axes)
+        figs = overview(plt, s, hops_shown, t0, t1, tag, which, axes, runs)
         if not figs:
             hint = ""
             if which and "tracking" in which and "qe-x" in s and "RefRoll" not in s:
@@ -1080,7 +1204,8 @@ def main(argv=None):
 
     if args.save:
         args.save.mkdir(parents=True, exist_ok=True)
-        stem = args.csv.stem + (f"_hop{args.hop}" if args.hop is not None else "")
+        stem = args.csv.stem + (f"_hop{args.hop}" if args.hop is not None else "") + \
+            (f"_run{args.run}" if args.run is not None else "")
         for name, fig in figs:
             out = args.save / f"{stem}_{name}.png"
             fig.savefig(out, dpi=130)
