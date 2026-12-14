@@ -901,7 +901,7 @@ def mark_control(fig, tr, hops, t0, t1):
     fig.axes[0].legend(loc="upper left", fontsize=8, ncol=4, framealpha=0.7)
 
 
-FIGURES = ["feedforward", "tracking", "tracking-all", "position", "velocity", "attitude", "reference", "qe",
+FIGURES = ["feedforward", "ff-states", "tracking", "tracking-all", "position", "velocity", "attitude", "reference", "qe",
            "trajectory"]
 
 
@@ -933,6 +933,49 @@ def fig_feedforward(plt, s, runs, t0, t1, title):
     return fig
 
 
+def fig_ff_states(plt, s, runs, t0, t1, title):
+    """Commanded torque on top, then the 10 model states one per panel: attitude quaternion
+    q = [w, x, y, z], body rate omega [rad/s] (gyro) and wheel speed [rad/s] about the body axes."""
+    s = dict(s)
+    for a in "XYZ":
+        if f"Wheel{a}" in s:
+            t, v = s[f"Wheel{a}"]
+            s[f"WheelRate{a}"] = (t, v * 2 * np.pi / 60)
+    col = {"x": "C0", "y": "C3", "z": "C4"}
+    rows = [("torque [Nm]", [(f"FF-tau-{a}", col[a], f"τ_{a}") for a in "xyz"])]
+    rows += [(f"q_{c}", [(f"q-{c}", "C1" if c == "w" else col[c], None)]) for c in "wxyz"]
+    rows += [(f"ω_{a} [rad/s]", [(f"Gyro{a.upper()}", col[a], None)]) for a in "xyz"]
+    rows += [(f"Ω_{a} [rad/s]", [(f"WheelRate{a.upper()}", col[a], None)]) for a in "xyz"]
+    rows = [r for r in rows if any(n in s for n, _, _ in r[1])]
+    t1 = min(t1, max(s[n][0][-1] for r in rows for n, _, _ in r[1] if n in s))   # no empty tail
+    fig, axes = plt.subplots(len(rows), 1, sharex=True, squeeze=False, figsize=(10, 1.0 + 1.45 * len(rows)))
+    axes = axes[:, 0]
+    for ax, (label, cols) in zip(axes, rows):
+        for n, color, lab in cols:
+            plot_line(ax, s, n, t0, t1, color=color, **STYLE["est"])
+            if lab:
+                ax.lines[-1].set_label(lab)
+        ax.set_ylabel(label, fontsize=9)
+        ax.grid(True, alpha=0.3)
+        for j, r in enumerate(runs):
+            if r.t_stop < t0 or r.t_start > t1:
+                continue
+            if r.t_start <= t0 + 0.02 and r.t_stop >= t1 - 0.02:   # torque on the whole window
+                continue
+            ax.axvspan(r.t_start, r.t_stop, color="C2", alpha=0.12, lw=0,
+                       label="torque on" if ax is axes[0] and j == 0 else None)
+    axes[0].axhline(TAU_MAX_NM, color="0.4", lw=1, ls="--", label=f"limit ±{TAU_MAX_NM:g} Nm")
+    axes[0].axhline(-TAU_MAX_NM, color="0.4", lw=1, ls="--")
+    axes[0].legend(loc="upper left", fontsize=8, ncol=5, framealpha=0.7)
+    axes[-1].set_xlabel("time [s]")
+    axes[-1].set_xlim(t0, t1)
+    set_time_ticks(axes[-1], t0, t1)
+    fig.suptitle(title)
+    fig.align_ylabels(axes)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.45 / fig.get_figheight()))
+    return fig
+
+
 def overview(plt, s, hops, t0, t1, tag, which=None, axes=None, runs=()):
     """The standard figures; which: names from FIGURES to draw (None = all that have data)."""
     want = (lambda n: True) if not which else (lambda n: n in which)
@@ -941,6 +984,9 @@ def overview(plt, s, hops, t0, t1, tag, which=None, axes=None, runs=()):
     if want("feedforward") and any(f"FF-tau-{a}" in s for a in "xyz"):
         figs.append(("feedforward", fig_feedforward(plt, s, runs, t0, t1,
                                                     f"Feedforward torque profile, open-loop response{tag}")))
+    if want("ff-states") and any(f"FF-tau-{a}" in s for a in "xyz"):
+        figs.append(("ff_states", fig_ff_states(plt, s, runs, t0, t1,
+                                                f"Feedforward torque profile and the 10 states{tag}")))
     if want("tracking") and "RefRoll" in s:
         axes = axes or controlled_axes(s)
         tr = s["RefYaw"][0]
