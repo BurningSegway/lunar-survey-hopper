@@ -114,25 +114,26 @@ void setFeedforwardActive(bool active);
  *
  * t = 0 is the moment freefall is confirmed (FREEFALL_DEBOUNCE_MS after |a|
  * first drops below the threshold). Between keyframes the torque is linearly
- * interpolated; two keyframes at the same time make a step. After
- * FF_PROFILE_DURATION_S the torque is zero.
+ * interpolated; two keyframes at the same time make a step. After the last
+ * keyframe its value is held. The profile runs until control stops: landing
+ * detected or IMU acceleration stale (or the safety timeout below).
  *
- * Current profile: constant step for the full 1 s, one value per axis:
- * tau_x = +0.35 Nm, tau_y = -0.40 Nm, tau_z = +0.25 Nm. The wheels are
- * still spinning when it ends (no torque brings them back).
+ * Current profile: constant step, one value per axis, from freefall until
+ * landing: tau_x = +0.35 Nm, tau_y = -0.40 Nm, tau_z = +0.25 Nm.
  */
 struct TorqueKeyframe {
   float t_s;
   float tau[3];   // tau_x, tau_y, tau_z [Nm]
 };
 
-constexpr float FF_PROFILE_DURATION_S = 1.0f;
-
 constexpr TorqueKeyframe FF_PROFILE[] = {
   // t [s]    tau_x    tau_y    tau_z
   { 0.00f, {  0.35f,  -0.40f,   0.25f } },
-  { 1.00f, {  0.35f,  -0.40f,   0.25f } },
 };
+
+// Safety net only: torque is cut if no landing has been detected this long
+// after freefall (e.g. the robot was caught softly). 0 = no timeout.
+constexpr float FF_SAFETY_TIMEOUT_S = 5.0f;
 constexpr size_t FF_PROFILE_LENGTH = sizeof(FF_PROFILE) / sizeof(FF_PROFILE[0]);
 
 // Hard torque limit per axis [Nm]; the profile is clamped to this.
@@ -143,10 +144,10 @@ constexpr bool ffProfileIsValid() {
   for (size_t k = 1; k < FF_PROFILE_LENGTH; ++k) {
     if (FF_PROFILE[k].t_s < FF_PROFILE[k - 1].t_s) return false;
   }
-  return FF_PROFILE[FF_PROFILE_LENGTH - 1].t_s <= FF_PROFILE_DURATION_S;
+  return true;
 }
 static_assert(ffProfileIsValid(),
-              "FF_PROFILE must start at t = 0, have non-decreasing times and end by FF_PROFILE_DURATION_S");
+              "FF_PROFILE must start at t = 0 and have non-decreasing times");
 
 // Torque command period (100 Hz).
 constexpr uint32_t FF_COMMAND_PERIOD_US = 10000;
@@ -171,10 +172,10 @@ float    feedforwardTimeS   = 0.0f;    // profile time of the last command
 float    ff_torque[3]       = { 0 };   // commanded model-frame tau_x, tau_y, tau_z after clamping
 bool     forceTorqueCommand = false;   // send the first command right away
 
-// Profile value at time t (linear interpolation, zero outside [0, duration)).
+// Profile value at time t (linear interpolation, last value held, zero for t < 0).
 void evaluateFeedforwardProfile(float t, float tau[3]) {
   for (size_t axis = 0; axis < 3; ++axis) tau[axis] = 0.0f;
-  if (t < 0.0f || t >= FF_PROFILE_DURATION_S) return;
+  if (t < 0.0f) return;
 
   // First keyframe strictly after t; interpolate from the one before it.
   for (size_t k = 1; k < FF_PROFILE_LENGTH; ++k) {
@@ -188,7 +189,7 @@ void evaluateFeedforwardProfile(float t, float tau[3]) {
       return;
     }
   }
-  // Past the last keyframe but inside the duration: hold the last value.
+  // Past the last keyframe: hold its value until control stops.
   for (size_t axis = 0; axis < 3; ++axis) {
     tau[axis] = FF_PROFILE[FF_PROFILE_LENGTH - 1].tau[axis];
   }
@@ -390,13 +391,14 @@ void setFeedforwardActive(bool active) {
 }
 
 // Plays the profile at the current time and sends it to the wheels.
-// Ends the profile (zero torque) once t passes FF_PROFILE_DURATION_S.
+// Runs until setFeedforwardActive(false) (landing / stale IMU), or the
+// safety timeout.
 void runFeedforward() {
   feedforwardTimeS = (uint32_t)(micros() - feedforwardStartUs) * 1e-6f;
-  if (feedforwardTimeS >= FF_PROFILE_DURATION_S) {
+  if (FF_SAFETY_TIMEOUT_S > 0.0f && feedforwardTimeS >= FF_SAFETY_TIMEOUT_S) {
     feedforwardActive = false;
     commandZeroTorque();
-    Serial.println("Feedforward profile finished");
+    Serial.println("WARNING: no landing detected; feedforward stopped by safety timeout");
     return;
   }
 
@@ -676,8 +678,8 @@ void loop() {
     }
     if (telemetry.on(TLM_FF_TORQUE)) {
       // Commanded model-frame torque (after clamping) and profile time
-      // since freefall was confirmed. FF-t holds its last value after the
-      // profile ends or is cut short by landing; FF-active says which.
+      // since freefall was confirmed. FF-t holds its last value after
+      // control stops, so it gives the length of the run.
       Telemetry::value(Serial, "FF-tau-x", ff_torque[TAU_X]);
       Telemetry::value(Serial, "FF-tau-y", ff_torque[TAU_Y]);
       Telemetry::value(Serial, "FF-tau-z", ff_torque[TAU_Z]);

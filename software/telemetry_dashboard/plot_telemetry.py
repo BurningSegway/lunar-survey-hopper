@@ -254,7 +254,7 @@ class FFRun:
     t_start: float      # profile t = 0 (freefall confirmed), from t - FF-t while active
     t_stop: float       # first FF-active = 0 sample after the start
     t_land: float       # Airborne 1 -> 0 after the start (nan if not recorded)
-    completed: bool     # profile ran to its end (False: cut short by landing / stale IMU)
+    duration: float     # torque-on time, FF-t held by the firmware after control stops (nan if unknown)
 
 
 def nearest(s: Series, name: str, t: np.ndarray) -> np.ndarray:
@@ -279,14 +279,14 @@ def find_ff_runs(s: Series) -> list[FFRun]:
         t_act = ta[k:j]
         t_start = float(np.median(t_act - nearest(s, "FF-t", t_act)))
         t_stop = float(ta[j]) if j < len(ta) else float(ta[-1])
-        completed = j < len(ta) and float(nearest(s, "FF-t", ta[j:j + 1])[0]) >= 0.999
+        duration = float(nearest(s, "FF-t", ta[j:j + 1])[0]) if j < len(ta) else np.nan
         t_land = np.nan
         if "Airborne" in s:
             tb, b = s["Airborne"]
             fall = np.flatnonzero((tb > t_start) & (b < 0.5))
             if len(fall):
                 t_land = float(tb[fall[0]])
-        runs.append(FFRun(len(runs) + 1, t_start, t_stop, t_land, completed))
+        runs.append(FFRun(len(runs) + 1, t_start, t_stop, t_land, duration))
     return runs
 
 
@@ -1122,8 +1122,8 @@ def main(argv=None):
             print("\nfeedforward runs:")
             for r in runs:
                 land = f"landing {r.t_land:8.2f} s" if np.isfinite(r.t_land) else "no landing recorded"
-                print(f"  {r.index}: start {r.t_start:8.2f} s  torque off {r.t_stop:8.2f} s  {land}  "
-                      f"{'complete' if r.completed else 'cut short'}")
+                dur = f"torque on {r.duration:.3f} s" if np.isfinite(r.duration) else "still on at end of file"
+                print(f"  {r.index}: start {r.t_start:8.2f} s  torque off {r.t_stop:8.2f} s  {land}  {dur}")
         if aligns:
             print("\nVicon alignment:")
             for a in aligns:
