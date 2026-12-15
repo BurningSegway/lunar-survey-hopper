@@ -34,6 +34,9 @@ class ViewerApplicationTests(unittest.TestCase):
         ):
             app.build_argument_parser().parse_args(["--gravity", "moon"])
 
+    def test_help_text_formats(self) -> None:
+        self.assertIn("3% of the Mid-360S", app.build_argument_parser().format_help())
+
     def test_track_target_takes_x_y_and_excludes_no_target(self) -> None:
         parser = app.build_argument_parser()
         self.assertEqual(parser.parse_args(["--track-target", "4", "1"]).track_target, [4.0, 1.0])

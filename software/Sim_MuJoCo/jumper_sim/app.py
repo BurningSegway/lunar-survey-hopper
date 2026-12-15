@@ -100,7 +100,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--smooth", action="store_true",
-        help=f"simulate only {SMOOTH_LIDAR_FRACTION:.0%} of the Mid-360S's point rate, "
+        help=f"simulate only {SMOOTH_LIDAR_FRACTION:.0%}% of the Mid-360S's point rate, "
         "so the viewer runs without stutter on a CPU (--lidar-fraction overrides it)",
     )
     parser.add_argument(
