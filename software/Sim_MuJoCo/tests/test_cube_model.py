@@ -322,6 +322,22 @@ class ZeroGravityModelComparisonTests(unittest.TestCase):
                     mock.patch("builtins.print"):
                 main()
             self.assertTrue((folder / "model" / "run_sdi.png").is_file())
+            # --separate also draws each column as a figure of its own (from the
+            # saved results, too): one comparison each.
+            with mock.patch("model_comparison.compare.RESULTS_DIR", results), \
+                    mock.patch("sys.argv", argv + ["--replot", "--separate"]), \
+                    mock.patch("model_comparison.compare.compare",
+                               side_effect=AssertionError("ran")), \
+                    mock.patch("builtins.print"):
+                main()
+            self.assertTrue({f"run_{name}_sdi.{ext}" for name in ("ode4", "ode3")
+                             for ext in ("png", "pdf")} <= {p.name for p in results.iterdir()})
+            self.assertFalse((results / "run_mujoco_sdi.png").exists())
+            with mock.patch("model_comparison.compare.RESULTS_DIR", folder / "model"), \
+                    mock.patch("sys.argv", ["compare", "--label", "run", "--replot", "--separate"]), \
+                    mock.patch("builtins.print"):
+                main()  # without --matlab: the one column, against the model (4.15)
+            self.assertTrue((folder / "model" / "run_model_sdi.png").is_file())
 
     def test_the_comparison_uses_ideal_motors_unless_asked(self) -> None:
         argv = ["compare", "--label", "run", "--duration", "0.02"]

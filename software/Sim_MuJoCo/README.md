@@ -850,6 +850,50 @@ CPU lidar caster): 10 s of a Moon hop simulate in 5.1 s of wall time with
 the camera recording video and stills and showing live frames, against
 ~4 s without, still ~2x faster than real time.
 
+## Videos of a hop
+
+`python -m jumper_sim.film` renders one hop to `videos/<label>.mp4`
+(git-ignored; H.264, needs `ffmpeg`) without opening a window. It steps the
+simulation itself and renders a frame every 1/FPS *simulated* seconds, so
+the video is smooth however long a step takes (the viewer is paced to the
+wall clock and stutters when lidar batches run late on a CPU). Each frame
+(1920x1080, 30 fps by default) has:
+
+- the chase view: a free camera centred on the robot, looking across the
+  jump from a little behind (azimuth = heading to the target + 60 deg,
+  elevation -20 deg, 4 m away), with the viewer's overlays (landing plane,
+  target line, lidar sample, `h = ...` label);
+- the belly camera's view, top right, framed (`--no-camera` leaves it out, `--camera-scale` sets its width as a
+  fraction of the frame, 0.35);
+- an information panel, top left: the hop phase (coloured), simulated time
+  (and the slow-motion factor), height above the last ground contact,
+  attitude control (on, starting during the free fall after the cutoff, or
+  off on the ground), the reference (hold the jump attitude, bottom (-z) at
+  the target, level, landing plane), the attitude error to it, the
+  predicted time to impact and the wheel speeds;
+- notes right under the panel: before the jump, how far away the target
+  is and how far the body leans towards it, with the lean the legs aim
+  for ("Target is 11.1 m away, leaning 8.5 deg towards it (aim 9.7)"),
+  and from the moment the robot decides to turn to the landing plane until
+  the touchdown, "Turning to the landing plane: N deg, T s to impact".
+  `--no-hud` leaves out the panel and notes.
+
+The robot jumps at 2 s (`--jump-at`, so the legs have leaned towards the
+target first) and the video ends 1.5 s after it is back in GROUND
+(`--after-settle`) or at 40 s (`--max-time`). Other options: `--controller`
+(default `lqr`), `--track-target X Y` (default 10 5) or `--no-target`,
+`--earth`, `--fps`, `--size W H`, `--slow-descent [RATE]` (as the viewer's:
+RATE x real time from the apex to the impact), `--show-landing-map`,
+`--azimuth`, `--elevation`, `--distance` (chase camera), `--lidar-fraction`
+(default 1 with a GPU, 0.1 without). A 12 s Moon hop renders in ~80 s with
+the GPU caster.
+
+```sh
+.venv/bin/python -m jumper_sim.film --label hop_belly_camera
+.venv/bin/python -m jumper_sim.film --label landing --slow-descent --show-landing-map \
+    --no-camera --elevation -60 --distance 8
+```
+
 ## Terrain
 
 The terrain is a 100 x 100 m moon crater field (about 5 m of
@@ -972,7 +1016,7 @@ python -m model_comparison --label NAME [--x0 q1 q2 q3 q4 wx wy wz Ox Oy Oz]
     [--profile step|doublets] [--torque tx ty tz] [--torque-time T] [--duration D]
     [--input spin|motor] [--model-wheel-inertia J] [--bearing-friction]
     [--view] [--view-speed S] [--wheel-inertia J] [--matlab CSV [CSV ...]]
-    [--simulink-solver NAME [NAME ...]] [--replot] [--amplitude A]
+    [--simulink-solver NAME [NAME ...]] [--replot] [--separate] [--amplitude A]
     [--motor-limits] [--torque-limit T]
 ```
 
@@ -1052,6 +1096,24 @@ python -m model_comparison --label simulink_1khz --profile doublets --duration 2
     --simulink-solver ode4 ode3
 ```
 
+`--separate` also draws each column of `NAME_sdi` as a figure of its own,
+one comparison each (one column, 12 x 16 cm, like the robot-vs-Simulink
+figure below): `NAME_<csv name>_sdi` per `--matlab` run, or `NAME_model_sdi`
+against (4.15), PNG and PDF. For the run above (user's request,
+2026-12-15): `results/simulink_1khz_ode4_1khz_sdi` and
+`simulink_1khz_ode3_1khz_sdi`; the full run redraws `simulink_1khz_sdi`
+pixel for pixel:
+
+```sh
+python -m model_comparison --label simulink_1khz --profile doublets --duration 20 \
+    --matlab model_comparison/matlab/ode4_1khz.csv model_comparison/matlab/ode3_1khz.csv \
+    --simulink-solver ode4 ode3 --separate
+```
+
+(With `--replot` it reads MuJoCo back from `results/NAME.csv`, 9
+significant digits, so the error panels can move by a pixel against a full
+run's.)
+
 | Simulink run | q | w [rad/s] | Omega [rad/s] |
 |---|---|---|---|
 | ode3, 1 kHz | 4.9e-4 | 1.4e-4 | 9.8e-5 |
@@ -1102,10 +1164,10 @@ The doublets for 20 s from `x0 = [0.29 0.11 -0.30 1 0.1 -0.2 0.15 0 2 0]`
 speed apart at most. See
 "Zero-g check" above for what the options mean and the measured results.
 
-**The real robot** (`robot_log.py`): the robot's own log of a test, drawn as
-one column of the SDI figure (the torque command on top, the states
-`x_1`..`x_10` below, same lettering, colours and panel size), to set beside
-the Simulink and MuJoCo panels:
+**The real robot** (`robot_log.py`): the robot's own log of a test, drawn
+alone (`compare.plot_run_sdi`: the torque command on top, the states
+`x_1`..`x_10` below, same lettering, colours and panel size as the SDI
+figure's), to set beside the Simulink and MuJoCo panels:
 
 ```sh
 python -m model_comparison.robot_log model_comparison/robot/feed_forward.csv \

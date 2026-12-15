@@ -441,6 +441,54 @@ def plot_sdi(path, t, sim, references: list[Reference], tau: np.ndarray | None =
         plt.close(fig)
 
 
+# One run alone (robot_log): one column of the SDI figure, its
+# torque and one states row, the panels as tall as the 16 cm figure's.
+RUN_SIZE = (12.0 / 2.54, 9.0 / 2.54)  # [in]
+
+
+def plot_run_sdi(path, t, states, title: str, t_tau, tau) -> None:
+    """One run alone, SDI style (``robot_log``'s robot figure): the torque
+    ``tau`` (at ``t_tau``) on top, the states x_1..x_10 below headed
+    ``title``, with ``plot_sdi``'s lettering, colours, legend column and
+    panel height. Written as ``path`` (PNG, 300 dpi) and as PDF."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.ticker
+
+    with plt.rc_context(SDI_STYLE):
+        fig, (torque_ax, ax) = plt.subplots(2, 1, figsize=RUN_SIZE, sharex=True,
+                                            layout="constrained",
+                                            gridspec_kw={"height_ratios": (1.4, 2.6)})
+        for i, (color, axis) in enumerate(zip(MATLAB_COLORS, "xyz")):
+            torque_ax.plot(t_tau, tau[:, i], color=color, drawstyle="steps-post",
+                           label=f"$\\tau_{axis}$")
+        torque_ax.set_title("Torque profile", fontweight="bold", loc="left")
+        torque_ax.set_ylabel(r"$\tau$ [N$\cdot$m]")
+        peak = float(np.abs(tau).max()) or 1.0
+        torque_ax.set_ylim(-1.5 * peak, 1.5 * peak)
+        torque_ax.set_yticks((-peak, 0.0, peak))
+        torque_ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=3,
+                         frameon=False, borderpad=0.0, borderaxespad=0.15,
+                         handlelength=1.2, columnspacing=0.8)
+        for i, color in enumerate(SDI_COLORS):
+            ax.plot(t, states[:, i], color=color, label=f"$x_{{{i + 1}}}$")
+        ax.set_title(title, fontweight="bold", loc="left")
+        ax.set_ylabel(r"$x_i$ [$-$, rad/s]")
+        ax.set_xlabel("Time [s]")
+        for a in (torque_ax, ax):
+            a.grid(True)
+            a.set_xlim(0.0, t[-1])
+            a.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5, steps=(1, 2, 5, 10)))
+        handles, names = ax.get_legend_handles_labels()
+        fig.legend(handles, names, loc="outside left center", ncol=1, frameon=False,
+                   handlelength=1.4, labelspacing=0.5)
+        fig.align_ylabels((torque_ax, ax))
+        fig.savefig(path, dpi=300)
+        fig.savefig(Path(path).with_suffix(".pdf"))
+        plt.close(fig)
+
+
 def load_matlab(path) -> tuple[np.ndarray, np.ndarray]:
     """A MATLAB run's states: CSV ``t, q1..q4, wx..wz, Omega_x..Omega_z``, as
     ``matlab/export_states.m`` writes it from a Simulink timeseries."""
@@ -529,6 +577,10 @@ def main() -> None:
                              f"{WHEEL_MOTOR.torque_limit})")
     parser.add_argument("--bearing-friction", action="store_true",
                         help="keep MuJoCo's wheel bearing friction (not in (4.15))")
+    parser.add_argument("--separate", action="store_true",
+                        help="also draw each column of <label>_sdi as a figure of its own "
+                             "(one comparison each, one column: <label>_<csv name>_sdi per "
+                             "--matlab run, <label>_model_sdi against the model)")
     parser.add_argument("--replot", action="store_true",
                         help="redraw <label>_sdi from the saved results/<label>.csv (and "
                              "the --matlab runs) instead of running MuJoCo and (4.15), "
@@ -601,6 +653,13 @@ def main() -> None:
         references.append(Reference(result["t"], result["model"], "Eq. (4.15)", "RK45"))
     plot_sdi(sdi, result["t"], result["sim"], references, tau=result["tau"],
              sim_info=mujoco_solver_label(model))
+    separate = []
+    if args.separate:  # each column of the figure on its own
+        names = [path.stem for path in args.matlab or ()] or ["model"]
+        for name, reference in zip(names, references):
+            separate.append(stem.with_name(f"{args.label}_{name}_sdi.png"))
+            plot_sdi(separate[-1], result["t"], result["sim"], [reference], tau=result["tau"],
+                     sim_info=mujoco_solver_label(model))
 
     ids = find_model_ids(model)
     inertia = robot_inertia(model, ids.root_joint, ids.wheel_joints)
@@ -627,6 +686,8 @@ def main() -> None:
         print(path)
     print(sdi)
     print(sdi.with_suffix(".pdf"))
+    for path in separate:
+        print(path)
     print(f"for the caption: {caption}")
     if view is not None:
         print("Close the viewer window to exit.")

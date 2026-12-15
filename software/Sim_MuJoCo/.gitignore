@@ -14,3 +14,5 @@ DepthCapture_*.png
 model_comparison/results/*.csv
 # Belly camera output (python -m jumper_sim --camera-video / --camera-interval)
 camera/
+# Videos (python -m jumper_sim.film)
+videos/

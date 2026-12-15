@@ -49,8 +49,7 @@ import zipfile
 import numpy as np
 
 from .compare import (
-    MATLAB_COLORS, RESULTS_DIR, SDI_COLORS, SDI_STYLE, STATE_NAMES, Reference, load_matlab,
-    plot_sdi, sample_rate_label,
+    RESULTS_DIR, STATE_NAMES, Reference, load_matlab, plot_run_sdi, plot_sdi, sample_rate_label,
 )
 
 _XLSX = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -60,10 +59,6 @@ _XLSX = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 # positive rotation along the body axis.
 ODRIVE_FOR_AXIS = (1, 2, 0)
 WHEEL_SIGN = (-1.0, 1.0, -1.0)
-
-# One column of the SDI figure, its torque and one states row (12 cm wide,
-# the panels as tall as the 16 cm figure's).
-ROBOT_SIZE = (12.0 / 2.54, 9.0 / 2.54)  # [in]
 
 
 def load_robot_log(path, odrive_for_axis=ODRIVE_FOR_AXIS, wheel_sign=WHEEL_SIGN
@@ -129,47 +124,9 @@ def write_comparison_csv(path, t_ref, ref, t, robot) -> None:
 
 
 def plot_robot_sdi(path, t, states, tau, title: str) -> None:
-    """The torque command and the states x_1..x_10, SDI style; ``title``
-    heads the states panel. Written as ``path`` (PNG, 300 dpi) and as PDF."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import matplotlib.ticker
-
-    with plt.rc_context(SDI_STYLE):
-        fig, (torque_ax, ax) = plt.subplots(2, 1, figsize=ROBOT_SIZE, sharex=True,
-                                            layout="constrained",
-                                            gridspec_kw={"height_ratios": (1.4, 2.6)})
-        # The torque from the feed-forward's start (t = 0), held between samples.
-        t_tau = np.concatenate([[0.0], t])
-        tau = np.vstack([tau[:1], tau])
-        for i, (color, axis) in enumerate(zip(MATLAB_COLORS, "xyz")):
-            torque_ax.plot(t_tau, tau[:, i], color=color, drawstyle="steps-post",
-                           label=f"$\\tau_{axis}$")
-        torque_ax.set_title("Torque profile", fontweight="bold", loc="left")
-        torque_ax.set_ylabel(r"$\tau$ [N$\cdot$m]")
-        peak = float(np.abs(tau).max()) or 1.0
-        torque_ax.set_ylim(-1.5 * peak, 1.5 * peak)
-        torque_ax.set_yticks((-peak, 0.0, peak))
-        torque_ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=3,
-                         frameon=False, borderpad=0.0, borderaxespad=0.15,
-                         handlelength=1.2, columnspacing=0.8)
-        for i, color in enumerate(SDI_COLORS):
-            ax.plot(t, states[:, i], color=color, label=f"$x_{{{i + 1}}}$")
-        ax.set_title(title, fontweight="bold", loc="left")
-        ax.set_ylabel(r"$x_i$ [$-$, rad/s]")
-        ax.set_xlabel("Time [s]")
-        for a in (torque_ax, ax):
-            a.grid(True)
-            a.set_xlim(0.0, t[-1])
-            a.xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5, steps=(1, 2, 5, 10)))
-        handles, names = ax.get_legend_handles_labels()
-        fig.legend(handles, names, loc="outside left center", ncol=1, frameon=False,
-                   handlelength=1.4, labelspacing=0.5)
-        fig.align_ylabels((torque_ax, ax))
-        fig.savefig(path, dpi=300)
-        fig.savefig(Path(path).with_suffix(".pdf"))
-        plt.close(fig)
+    """The robot alone (``compare.plot_run_sdi``), its torque drawn from the
+    feed-forward's start (t = 0)."""
+    plot_run_sdi(path, t, states, title, np.concatenate([[0.0], t]), np.vstack([tau[:1], tau]))
 
 
 def main(argv=None) -> None:
