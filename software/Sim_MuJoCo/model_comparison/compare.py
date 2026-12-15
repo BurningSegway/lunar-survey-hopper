@@ -342,10 +342,18 @@ class Reference(NamedTuple):
 # the caption.
 SDI_COLUMN_SIZE = (12.0 / 2.54, 16.0 / 2.54)  # [in]
 SDI_PAGE_SIZE = (24.7 / 2.54, 14.5 / 2.54)  # [in]
+# The SDI figures' lettering and lines (also robot_log's).
+SDI_STYLE = {"font.family": "sans-serif", "font.size": 10,
+             "axes.titlesize": 11, "axes.labelsize": 10,
+             "xtick.labelsize": 10, "ytick.labelsize": 10,
+             "legend.fontsize": 10, "axes.linewidth": 0.6,
+             "axes.edgecolor": "#262626", "grid.color": "#DFDFDF",
+             "grid.linewidth": 0.6, "lines.linewidth": 1.1,
+             "pdf.fonttype": 42}
 
 
 def plot_sdi(path, t, sim, references: list[Reference], tau: np.ndarray | None = None,
-             sim_info: str = "") -> None:
+             sim_info: str = "", sim_label: str = "MuJoCo") -> None:
     """Simulink Data Inspector style: all 10 states x_1..x_10 on one axes.
 
     One column per reference (a Simulink run, or the model (4.15)), top to
@@ -354,7 +362,9 @@ def plot_sdi(path, t, sim, references: list[Reference], tau: np.ndarray | None =
     reference's samples). Each row shares its y-axis across the columns (the
     states' two rows one range), so the columns compare by eye. The x_i legend
     is drawn once, in a column left of the panels, the torque legend on the first
-    torque panel's title line. Panel titles carry each run's solver and rate (``Reference.info``, ``sim_info``); no figure title (it goes in the
+    torque panel's title line. Panel titles carry each run's solver and rate (``Reference.info``, ``sim_info``);
+    ``sim_label`` names the run compared ("MuJoCo", or "Robot" for the
+    robot's log, ``robot_log``); no figure title (it goes in the
     report's caption). Written as ``path`` (PNG, 300 dpi) and the same name as
     PDF (vector, for LaTeX).
     """
@@ -364,13 +374,7 @@ def plot_sdi(path, t, sim, references: list[Reference], tau: np.ndarray | None =
     import matplotlib.ticker
 
     columns = len(references)
-    with plt.rc_context({"font.family": "sans-serif", "font.size": 10,
-                         "axes.titlesize": 11, "axes.labelsize": 10,
-                         "xtick.labelsize": 10, "ytick.labelsize": 10,
-                         "legend.fontsize": 10, "axes.linewidth": 0.6,
-                         "axes.edgecolor": "#262626", "grid.color": "#DFDFDF",
-                         "grid.linewidth": 0.6, "lines.linewidth": 1.1,
-                         "pdf.fonttype": 42}):
+    with plt.rc_context(SDI_STYLE):
         ratios = ((1.4,) if tau is not None else ()) + (2.6, 2.6, 2.0)
         fig, grid = plt.subplots(len(ratios), columns,
                                  figsize=SDI_COLUMN_SIZE if columns == 1 else SDI_PAGE_SIZE,
@@ -394,9 +398,9 @@ def plot_sdi(path, t, sim, references: list[Reference], tau: np.ndarray | None =
                 torque_ax.set_title("Torque profile", fontweight="bold", loc="left")
             panels = ((axes[0], reference.t, reference.states,
                        f"{reference.label}{suffix(reference.info)}"),
-                      (axes[1], t, sim, f"MuJoCo{suffix(sim_info)}"),
+                      (axes[1], t, sim, f"{sim_label}{suffix(sim_info)}"),
                       (axes[2], reference.t, error / 10.0**exponent,
-                       f"Error: MuJoCo $-$ {reference.label}{scale}"))
+                       f"Error: {sim_label} $-$ {reference.label}{scale}"))
             for ax, time, states, name in panels:
                 for i, color in enumerate(SDI_COLORS):
                     ax.plot(time, states[:, i], color=color, label=f"$x_{{{i + 1}}}$")

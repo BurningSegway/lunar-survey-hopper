@@ -17,6 +17,7 @@ read it for options, controls and measured results.
 .venv/bin/python -m benchmarks.framerate_benchmark --label NAME  # viewer loop fps over a hop (no window)
 .venv/bin/python -m benchmarks.turn_rate_benchmark --label NAME [--mode open-loop] [--gain design full] [--angles ...] [--directions both|positive|negative] [--view]  # turn time per degree in flight: LQR reference steps (default) or an open-loop full-torque wheel pulse
 .venv/bin/python -m model_comparison --label NAME           # zero g: MuJoCo vs (4.15) (+ --matlab CSV of a Simulink run), CSV + plots; --view opens a viewer
+.venv/bin/python -m model_comparison.robot_log LOG.csv --label NAME [--simulink FILE] [--odrive-for-axis X Y Z] [--wheel-signs SX SY SZ]  # the real robot's log (robot/feed_forward.csv) as one SDI column: q reordered scalar last, ODrive turns/s -> rad/s, wheels on the body axes with the feed-forward firmware's mapping (main: teensy-lqr-feedforward ODRIVE_FOR_AXIS {1,2,0}, WHEEL_TORQUE_SIGN {-1,1,-1}: x = -odrv1, y = +odrv2, z = -odrv0; the log is raw per ODrive); --simulink (Data Inspector .xlsx, x_4 = q_w, or export_states CSV) adds robot vs Simulink with the error, Simulink shifted to the robot's first FF-t
 pip --python .venv/bin/python install -r requirements.txt  # venv has no pip of its own
 ```
 

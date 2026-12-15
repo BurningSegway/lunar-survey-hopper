@@ -1102,6 +1102,62 @@ The doublets for 20 s from `x0 = [0.29 0.11 -0.30 1 0.1 -0.2 0.15 0 2 0]`
 speed apart at most. See
 "Zero-g check" above for what the options mean and the measured results.
 
+**The real robot** (`robot_log.py`): the robot's own log of a test, drawn as
+one column of the SDI figure (the torque command on top, the states
+`x_1`..`x_10` below, same lettering, colours and panel size), to set beside
+the Simulink and MuJoCo panels:
+
+```sh
+python -m model_comparison.robot_log model_comparison/robot/feed_forward.csv \
+    --label feed_forward_robot
+```
+
+`robot/feed_forward.csv` is the feed-forward drop of 2026-12-15
+(`Feed-forward-cut.csv`): the robot falls ~0.9 s with the wheel motors
+commanded a constant (0.35, -0.40, 0.25) N*m, logged at 50 Hz. Only the
+samples with the feed-forward on are used, timed from its start (`FF-t`).
+The states are the log's as the report numbers them: the quaternion
+reordered scalar last (`q-x, q-y, q-z, q-w`; the robot logs it scalar
+first), the body rates `GyroX/Y/Z` in rad/s, and the wheel speeds about the
+body axes in rad/s. The firmware (`teensy-firmware/teensy-lqr-feedforward/
+src/main.cpp` on main, 2026-12-14) logs each ODrive's raw `Vel_Estimate`
+(turns/s, in its own positive direction) but drives the wheels through
+`ODRIVE_FOR_AXIS = {1, 2, 0}` and `WHEEL_TORQUE_SIGN = {-1, 1, -1}`: odrv0 is
+the z wheel, odrv1 x and odrv2 y, and the x and z wheels are mounted along
+the negative body axis. So x_8..x_10 = (-odrv1, +odrv2, -odrv0) x 2 pi
+(`--odrive-for-axis`, `--wheel-signs` override it). Written as
+`results/feed_forward_robot_sdi.png`/`.pdf` (12 x 9 cm).
+
+`--simulink FILE` adds the comparison with a Simulink run of the same test,
+in the comparison's own one-column layout (12 x 16 cm): the torque,
+Simulink's states, the robot's, and the error robot - Simulink (at
+Simulink's samples, the robot interpolated), as
+`results/NAME_vs_simulink_sdi.png`/`.pdf` and `NAME_vs_simulink.csv`. FILE is
+the Data Inspector's Excel export (`time, x_val(1)..x_val(10)`; x_4 is q_w,
+scalar last, as in the report) or `export_states.m`'s CSV. Simulink starts
+from the robot's first sample (FF-t = 0.01 s), so its time is shifted by
+that much: both run on the time since the feed-forward started, up to the
+robot's last sample. `--simulink-solver NAME` names its solver in the panel
+title.
+
+```sh
+python -m model_comparison.robot_log model_comparison/robot/feed_forward.csv \
+    --label feed_forward_robot --simulink model_comparison/robot/feed_forward_simulink.xlsx
+```
+
+`robot/feed_forward_simulink.xlsx` (`matlab-comp-real.xlsx`, 2026-12-15) is
+the user's Simulink model from the robot's first attitude and body rates,
+with the wheels at rest, under the same torque for 0.9 s, variable step.
+Largest robot - Simulink over the fall: q 0.04 / 0.11 / 0.16 / 0.16, body
+rates 1.83 / 1.51 / 0.22 rad/s, wheel speeds 26 / 26 / 7 rad/s (with the
+log's own order and signs 112 / 36 / 103; x and z flipped only, 27 / 36 /
+11). All three wheels and body rates turn with the model's signs; the
+robot's wheels gain ~42 / 57 / 42 rad/s^2 against tau / J_w = 79.5 / 90.9 /
+56.8 (0.53 / 0.62 / 0.74 of it), and its x and y body rates end at about
+half the model's, z within 0.2 rad/s: less torque reaches the x and y
+wheels than commanded (Simulink's wheels also start at rest, the robot's at
+4-6 rad/s).
+
 ## Tuning
 
 Edit `ReactionWheelTuning`, `PidGains`, and `LqrLimits` in
