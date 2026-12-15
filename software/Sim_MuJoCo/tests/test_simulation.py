@@ -16,9 +16,11 @@ from jumper_sim.simulation import (
     FLIGHT_DEBOUNCE,
     JUMP_WINDUP_FORCE,
     MOON_GRAVITY,
+    WINCH_SPEED,
     JumperSimulation,
     LidarLandingReference,
     WheelControlMode,
+    min_draw_back,
 )
 from jumper_sim.controller import (
     ReactionWheelTuning,
@@ -171,6 +173,65 @@ class SimulationTests(unittest.TestCase):
         ideal = math.sqrt(2.0 * JUMP_SPRING_COUNT * JUMP_SPRING.energy / ROBOT_MASS)
         self.assertGreater(speed, 0.5 * ideal)
         self.assertLess(speed, 0.75 * ideal)
+
+    def _earth_hop_rise(self, draw_back: float | None) -> tuple[float, float]:
+        """(foot position wound before the jump, base rise at the apex) of an
+        Earth hop straight up from the spawn."""
+        model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+        data = mujoco.MjData(model)
+        simulation = JumperSimulation(model, data, "lqr", gravity=EARTH_GRAVITY,
+                                      landing_reference=False, draw_back=draw_back)
+        foot = model.jnt_qposadr[model.actuator_trnid[simulation.ids.wind_up_actuator][0]]
+        body = model.jnt_bodyid[simulation.ids.root_joint]
+        while data.time < 0.5:
+            simulation.step()
+        wound, start = float(data.qpos[foot]), float(data.xpos[body][2])
+        simulation.handle_key("space")
+        top = start
+        while data.time < 2.5:
+            simulation.step()
+            top = max(top, float(data.xpos[body][2]))
+        return wound, top - start
+
+    def test_smallest_draw_back_leaves_the_wound_foot_level_with_the_leg_tips(self) -> None:
+        # The foot's bottom 12.75 cm above the leg tips' at full compression.
+        self.assertAlmostEqual(min_draw_back(self.model), JUMP_SPRING.stroke - 0.1275, places=4)
+        self.assertEqual(self.simulation.draw_back, JUMP_SPRING.stroke)  # the default
+        with self.assertRaises(ValueError):
+            self.simulation.set_draw_back(0.1)
+        with self.assertRaises(ValueError):
+            self.simulation.set_draw_back(JUMP_SPRING.stroke + 0.01)
+
+    def test_a_smaller_draw_back_winds_the_foot_less_and_hops_lower(self) -> None:
+        smallest = min_draw_back(self.model)
+        wound, rise = self._earth_hop_rise(smallest)
+        self.assertAlmostEqual(wound, JUMP_SPRING.stroke - smallest, delta=0.005)  # on the stop
+        full_wound, full_rise = self._earth_hop_rise(None)
+        self.assertAlmostEqual(full_wound, 0.0, delta=0.005)
+        # Measured: 1.20 vs 2.05 m on Earth (Moon 7.2 vs 11.7 m).
+        self.assertLess(rise, 0.7 * full_rise)
+        self.assertGreater(rise, 0.4 * full_rise)
+
+    def test_a_new_draw_back_moves_the_stop_at_the_winch_speed(self) -> None:
+        simulation = JumperSimulation(self.model, self.data, "lqr", landing_reference=False)
+        foot = self.model.jnt_qposadr[self.model.actuator_trnid[simulation.ids.wind_up_actuator][0]]
+        joint = self.model.actuator_trnid[simulation.ids.wind_up_actuator][0]
+        va = self.model.jnt_dofadr[simulation.ids.root_joint]
+        while self.data.time < 1.0:
+            simulation.step()
+        simulation.set_draw_back(min_draw_back(self.model))
+        speed = 0.0
+        while self.data.time < 2.0:
+            simulation.step()
+            speed = max(speed, float(np.linalg.norm(self.data.qvel[va : va + 3])))
+        moved = WINCH_SPEED * 1.0
+        self.assertAlmostEqual(float(self.model.jnt_range[joint][0]), moved, delta=0.002)
+        self.assertAlmostEqual(float(self.data.qpos[foot]), moved, delta=0.005)  # foot on the stop
+        self.assertLess(speed, 0.1)  # the robot is not kicked
+        simulation.reset()  # wound at the draw-back again, at once
+        self.assertAlmostEqual(float(self.model.jnt_range[joint][0]),
+                               JUMP_SPRING.stroke - min_draw_back(self.model))
+        self.assertAlmostEqual(float(self.data.qpos[foot]), float(self.model.jnt_range[joint][0]))
 
     def test_takeoff_holds_the_attitude_from_before_the_jump(self) -> None:
         # Leaning towards the target, then jumping: the push turns the body,

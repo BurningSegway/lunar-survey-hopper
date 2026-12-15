@@ -93,6 +93,9 @@ Options:
   `[TARGET] ... --track-target X Y` so the run can be repeated.
 - `--no-target` uses no target: no target object, and the lidar tracks a
   point 3 m ahead of the take-off point.
+- `--draw-back MM` winds the jump springs to MM of compression, from 130 mm
+  (the wound foot level with the leg tips) to 257 mm (the full stroke, the
+  default): smaller hops (see "Spring draw-back").
 - `--scan-file PATH` is where the lidar point cloud is written (
   default: `pointclouds/target_scan.ply`). `--no-scan` turns scanning off.
   `--no-scan-window` keeps the file but does not open the live point cloud
@@ -879,7 +882,8 @@ wall clock and stutters when lidar batches run late on a CPU). Each frame
   for ("Target is 11.1 m away, leaning 8.5 deg towards it (aim 9.7)"),
   and from the moment the robot decides to turn to the landing plane until
   the touchdown, "Turning to the landing plane: N deg, T s to impact".
-  `--no-hud` leaves out the panel and notes.
+  `--no-hud` leaves out the panel and notes. The panel also shows the
+  spring draw-back.
 
 The robot jumps at 2 s (`--jump-at`, so the legs have leaned towards the
 target first) and the video ends 1.5 s after it is back in GROUND
@@ -888,11 +892,27 @@ target first) and the video ends 1.5 s after it is back in GROUND
 `--earth`, `--fps`, `--size W H`, `--slow-descent [RATE]` (as the viewer's:
 RATE x real time from the apex to the impact), `--show-landing-map`,
 `--azimuth`, `--elevation`, `--distance` (chase camera), `--lidar-fraction`
-(default 1 with a GPU, 0.1 without). A 12 s Moon hop renders in ~80 s with
-the GPU caster.
+(default 1 with a GPU, 0.1 without), `--draw-back MM`. A 12 s Moon hop
+renders in ~80 s with the GPU caster.
+
+`--hops N` films N jumps: after each landing, once back in GROUND, the legs
+lean the robot towards the target again (the target note is back meanwhile)
+and it jumps 1 s (`--aim-pause`) after the jump aim reports the lean, or 6 s
+after the landing if it never does (e.g. on ground steeper than 20 deg,
+where the jump aim is off). Not every target works: towards (24, 12) the
+first hop lands on a slope leaning the robot 20.6 deg away, and the second
+hop goes back; towards (0, 27) or (27, 0) the second hop lands within 0.7 m.
+
+`--compare-draw-back` films the same hop twice, side by side (each panel half
+the width, its own panel and a title): the full and the smallest spring
+draw-back. A fixed camera looks at the jump from the side (27 m away, 5 deg
+down, at the middle of the way to the target, 9.5 m up) and a trail shows
+each base's path; no belly camera, no slow motion.
 
 ```sh
 .venv/bin/python -m jumper_sim.film --label hop_belly_camera
+.venv/bin/python -m jumper_sim.film --label land_re_aim_hop --hops 2 --track-target 0 27 --max-time 60
+.venv/bin/python -m jumper_sim.film --label draw_back_side_by_side --compare-draw-back
 .venv/bin/python -m jumper_sim.film --label landing --slow-descent --show-landing-map \
     --no-camera --elevation -60 --distance 8
 ```
@@ -935,6 +955,36 @@ spend much of their energy on it (all 221 J in the robot would give
 10.3 m/s; a foot wound flush with the leg tips reached 9.8 m/s, ~4.7 m Earth
 / ~28 m Moon, but landed on its rigid stop and tipped 3 of 12 benchmark drops).
 Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
+
+### Spring draw-back
+
+For smaller hops the wind-up can draw the springs back less (`--draw-back
+MM`, `JumperSimulation(draw_back=...)` in metres, `set_draw_back`). A stand-in
+until the mechanism is modelled in more detail: a latch stop on the foot's
+slide joint (its lower range, stroke - draw-back) holds the wound foot, and
+the wind-up presses the foot against it as at full stroke (the full stroke
+keeps the stop at 0, as before). A new draw-back moves the stop at 5 cm/s
+(`WINCH_SPEED`, made up), so a wound foot is not kicked; a reset starts
+wound at the draw-back.
+
+Because the wound foot hangs 12.75 cm above the leg tips, the draw-back goes
+down only to 129.7 mm (`min_draw_back`: the foot level with the leg tips; less
+would start it below the ground and the contact throws the robot). And the
+spring's first ~127 mm of extension only throw the foot at the ground, so
+the hop falls off slowly at first. Measured straight up from the spawn (no
+target, so no lean):
+
+| draw-back | 257 mm | 220 mm | 190 mm | 160 mm | 145 mm | 130 mm |
+|---|---|---|---|---|---|---|
+| Moon apex | 11.7 m | 11.0 m | 10.7 m | 10.4 m | 9.1 m | 7.2 m |
+| Earth apex | 2.05 m | 1.95 m | 1.90 m | 1.82 m | 1.50 m | 1.20 m |
+
+Towards the target (10, 5), leaning: full 18.1 m apex, first touchdown 13.1 m
+out; smallest 6.9 m apex, 6.2 m out. The lean shortens legs, which brings the
+foot closer to the ground: less of the spring's energy is lost on the foot's
+fall, so the leaning hop goes higher than the one straight up.
+`python -m jumper_sim.film --compare-draw-back` films the two side by side
+(see "Videos of a hop").
 
 ## Lava tube cave
 

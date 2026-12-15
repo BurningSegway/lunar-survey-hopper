@@ -56,6 +56,15 @@ JUMP_CYCLE_DURATION = 3.0
 # Holds the foot against the wound stop: 25 % above the jump springs' force
 # at full compression; keep within the wind_up_motor ctrlrange in the MJCF.
 JUMP_WINDUP_FORCE = -1.25 * JUMP_SPRING_COUNT * JUMP_SPRING.max_force
+# Spring draw-back (user's request, 2026-12-15; a stand-in until the
+# mechanism is modelled in more detail): the wind-up winds the springs to a
+# chosen compression, held by a latch stop on the foot's slide joint (its
+# lower range, stroke - draw-back) that the wind-up motor presses the foot
+# against. The wound foot hangs above the leg tips (the springs sit at the
+# bottom of the cube), so the draw-back goes down only to where the foot is
+# level with them (`min_draw_back`). A new draw-back moves the stop at
+# WINCH_SPEED (made up), so a wound foot is not kicked out.
+WINCH_SPEED = 0.05  # m/s of foot travel
 # Simulator contact (phases, lidar, the tracker's restarts; attitude control
 # is gated on the IMU estimate instead): the robot counts as airborne again
 # only after this long without terrain contact, so rocking on the legs or a
@@ -286,6 +295,7 @@ class JumperSimulation:
         gravity: float = MOON_GRAVITY,
         lidar: LidarSpec | None = None,
         control_period: float = CONTROL_PERIOD,
+        draw_back: float | None = None,
     ) -> None:
         self.model = model
         self.data = data
@@ -298,6 +308,15 @@ class JumperSimulation:
         self._control_steps = steps
         self._steps_to_control = 0  # physics steps until the next control update
         self.ids = find_model_ids(model)
+        # Spring draw-back [m]: the latch stop at stroke - draw_back (full
+        # stroke: the stop at q = 0, as before the draw-back existed).
+        self._jump_joint = int(model.actuator_trnid[self.ids.wind_up_actuator][0])
+        self.full_draw_back = float(model.jnt_range[self._jump_joint][1])
+        self.min_draw_back = min_draw_back(model)
+        self.draw_back = self.full_draw_back
+        if draw_back is not None:
+            self.set_draw_back(draw_back)
+        self._wind_to_stop()
         self.tuning = tuning
         self.default_gravity = gravity
         self.selected_gravity = gravity
@@ -463,8 +482,29 @@ class JumperSimulation:
             return "[RESET] Simulation reset to initial state."
         return None
 
+    def set_draw_back(self, draw_back: float) -> None:
+        """Wind the springs to ``draw_back`` [m] of compression, between
+        ``min_draw_back`` and the full stroke; the stop moves there at
+        WINCH_SPEED."""
+        if not self.min_draw_back - 1e-9 <= draw_back <= self.full_draw_back + 1e-9:
+            raise ValueError(
+                f"draw-back {draw_back * 1000:.0f} mm is outside "
+                f"{self.min_draw_back * 1000:.0f}-{self.full_draw_back * 1000:.0f} mm"
+            )
+        self.draw_back = min(max(draw_back, self.min_draw_back), self.full_draw_back)
+
+    def _wind_to_stop(self) -> None:
+        """Start wound at the draw-back: the stop there and the foot on it."""
+        self._stop = self.full_draw_back - self.draw_back
+        self.model.jnt_range[self._jump_joint][0] = self._stop
+        foot = self.model.jnt_qposadr[self._jump_joint]
+        if self.data.qpos[foot] < self._stop:
+            self.data.qpos[foot] = self._stop
+            mujoco.mj_forward(self.model, self.data)
+
     def reset(self) -> None:
         mujoco.mj_resetData(self.model, self.data)
+        self._wind_to_stop()
         self.model.opt.gravity[2] = -self.default_gravity
         mujoco.mj_forward(self.model, self.data)
         self.controller.reset()
@@ -1144,6 +1184,12 @@ class JumperSimulation:
         for actuator_id, force in zip(self.ids.leg_actuators, leg_forces, strict=True):
             self.data.ctrl[actuator_id] = float(force)
 
+        stop = self.full_draw_back - self.draw_back
+        if self._stop != stop:  # the winch moves the latch stop
+            travel = WINCH_SPEED * float(self.model.opt.timestep)
+            self._stop = stop if abs(stop - self._stop) <= travel else (
+                self._stop + math.copysign(travel, stop - self._stop))
+            self.model.jnt_range[self._jump_joint][0] = self._stop
         if not self.jump_triggered:
             self.data.ctrl[self.ids.wind_up_actuator] = JUMP_WINDUP_FORCE
         else:
@@ -1154,6 +1200,22 @@ class JumperSimulation:
                 self.data.ctrl[self.ids.wind_up_actuator] = JUMP_WINDUP_FORCE
             else:
                 self.jump_triggered = False
+
+
+def min_draw_back(model: mujoco.MjModel) -> float:
+    """Smallest spring draw-back [m]: the wound foot's bottom level with the
+    leg tips' (legs at rest), the springs' stroke minus the foot's fall."""
+    ids = find_model_ids(model)
+    joint = int(model.actuator_trnid[ids.wind_up_actuator][0])
+    body = int(model.jnt_bodyid[joint])
+    geom = int(np.flatnonzero(model.geom_bodyid == body)[0])
+    foot = model.body_pos[body][2] + model.geom_pos[geom][2] - model.geom_size[geom][0]
+    tips = []
+    for leg in ids.leg_joints:
+        leg_geom = int(np.flatnonzero(model.geom_bodyid == model.jnt_bodyid[leg])[0])
+        tips.append(model.geom_size[leg_geom][0])  # capsule radius below its axis end
+    tip = float(np.min(_leg_feet(model, ids.leg_joints)[:, 2] - np.array(tips)))
+    return float(model.jnt_range[joint][1]) - (float(foot) - tip)
 
 
 def _leg_feet(model: mujoco.MjModel, leg_joints) -> np.ndarray:

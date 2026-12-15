@@ -93,6 +93,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--no-scan", action="store_true", help="do not collect the lidar point cloud",
     )
     parser.add_argument(
+        "--draw-back", type=float, default=None, metavar="MM",
+        help="spring draw-back in mm, from where the wound foot is level with the leg "
+        "tips (130 mm) to the full stroke (257 mm, the default): smaller hops",
+    )
+    parser.add_argument(
         "--lidar-fraction", type=float, default=None, metavar="F",
         help="fraction of the lidar's real point rate that is simulated "
         "(default: 1; 0.1 without an NVIDIA GPU, since the CPU "
@@ -200,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         track_target=track_target,
         target_scan=target_scan,
         lidar=lidar,
+        draw_back=None if args.draw_back is None else args.draw_back / 1000.0,
     )
     if simulation.target_scan is not None:
         simulation.target_scan.start_run()  # this run starts a fresh cloud

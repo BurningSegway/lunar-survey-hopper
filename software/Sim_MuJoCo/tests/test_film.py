@@ -110,6 +110,61 @@ class LandingTurnNoteTests(unittest.TestCase):
         self.assertEqual(writer.frames[-1][2], [])
 
 
+class _HoppingFake(_FakeSimulation):
+    """Each jump: airborne 0.05-0.15 s after the command, GROUND at 0.2 s,
+    the jump aim's report at 0.3 s."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.jumps = []
+
+    def handle_key(self, key):
+        self.jumps.append(self.data.time)
+        self.phase = FlightPhase.TAKEOFF
+        return None
+
+    def step(self) -> None:
+        self.data.time = round(self.data.time + 0.001, 6)
+        if not self.jumps:
+            return
+        since = round(self.data.time - self.jumps[-1], 6)
+        self.estimated_airborne = 0.05 <= since < 0.15
+        if since == 0.2:
+            self.phase = FlightPhase.GROUND
+        if since == 0.3:
+            self.flight_events.append("[AIM] Target 8.2 m away: leaning 8.1 deg towards it.")
+
+
+class HopRunnerTests(unittest.TestCase):
+    def test_jumps_again_after_the_legs_report_the_lean(self) -> None:
+        simulation = _HoppingFake()
+        stub = _Film(simulation)
+        notes = []
+        runner = film.HopRunner(simulation, stub, jump_at=0.05, hops=2, aim_pause=0.1)
+        while not runner.settled(0.05):
+            runner.advance(simulation.data.time + 0.01)
+            notes.append((simulation.data.time, stub.jumped))
+        self.assertEqual(simulation.jumps, [0.05, 0.45])  # landed 0.25, aimed 0.35, + 0.1 s
+        # The target note is back (jumped False) between the landing and the next jump.
+        self.assertTrue(all(not jumped for t, jumped in notes if 0.26 <= t < 0.45))
+        self.assertTrue(all(jumped for t, jumped in notes if t >= 0.46))
+        self.assertAlmostEqual(simulation.data.time, 0.7, delta=0.011)  # GROUND at 0.65 + 0.05 s
+
+    def test_side_by_side_films_the_simulations_in_step(self) -> None:
+        simulations = [_HoppingFake(), _HoppingFake()]
+
+        class Panel(_Film):
+            def frame(self, rate=1.0):
+                return np.full((2, 3, 3), len(self.simulation.jumps), np.uint8)
+
+        writer = _Writer()
+        film.film_side_by_side(simulations, [Panel(s) for s in simulations], writer, fps=100.0,
+                               jump_at=0.05, after_settle=0.05)
+        self.assertEqual([s.jumps for s in simulations], [[0.05], [0.05]])
+        self.assertEqual(writer.frames[-1].shape, (2, 6, 3))
+        self.assertAlmostEqual(simulations[0].data.time, 0.3, delta=0.011)  # GROUND 0.25 + 0.05
+
+
 @unittest.skipUnless(HAS_TERRAIN, "terrain_height.bin not generated")
 class FilmHopTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -140,6 +195,7 @@ class FilmHopTests(unittest.TestCase):
         self.assertEqual(rows["Attitude control"], "off (on the ground)")
         self.assertNotIn("Reference", rows)
         self.assertTrue(rows["Wheels"].endswith("rev/s"))
+        self.assertEqual(rows["Spring"], "drawn back 257 of 257 mm")
         # The target (10, 5) from the spawn near the origin.
         self.assertRegex(film.target_note(self.simulation),
                          r"^Target is 11\.\d m away, leaning -?\d+\.\d deg towards it")

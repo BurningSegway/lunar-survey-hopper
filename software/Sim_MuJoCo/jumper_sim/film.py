@@ -16,8 +16,10 @@ Each frame has:
   whether attitude control is on, what the reference is (hold, -z at the
   target, level, the landing plane), the attitude error to it, the
   predicted time to impact and the wheel speeds;
-* notes right under the panel: before the jump, how far away the target
-  is and how far the body leans towards it (``target_note``); when the
+* notes right under the panel: before the jump (and with ``--hops`` before
+  each next one, while the legs lean it towards the target again), how far
+  away the target is and how far the body leans towards it
+  (``target_note``); when the
   robot decides to turn to the landing plane, that event
   (``CAPTION_EVENTS``), until the touchdown.
 
@@ -26,6 +28,7 @@ the viewer's option of that name: ``app.time_rate``).
 
 Usage:
     python -m jumper_sim.film --label hop_camera
+    python -m jumper_sim.film --label re_aim --hops 3 --track-target 24 12 --max-time 60
     python -m jumper_sim.film --label landing_map --slow-descent --show-landing-map --no-camera \
         --elevation -60 --distance 8
 Writes videos/<label>.mp4 (H.264, the system ffmpeg).
@@ -54,7 +57,7 @@ from .lidar import LIVOX_MID360
 from .pointcloud import PointCloudRecorder
 from .simulation import JumperSimulation
 from .visualization import (
-    draw_flight_target, draw_height_label, draw_landing_map, draw_landing_plane,
+    _add_geom, draw_flight_target, draw_height_label, draw_landing_map, draw_landing_plane,
     draw_target_scan,
 )
 
@@ -64,11 +67,22 @@ FPS = 30.0
 JUMP_AT = 2.0  # s of sim time: the legs have leaned towards the target by then
 AFTER_SETTLE = 1.5  # s of sim time filmed after the robot is back in GROUND
 MAX_TIME = 40.0  # s of sim time
+# Several hops (--hops): the next jump comes AIM_PAUSE s after the jump aim
+# reports the lean towards the target, or AIM_TIMEOUT s after the landing.
+AIM_EVENT = "[AIM]"
+AIM_PAUSE = 1.0  # s of sim time
+AIM_TIMEOUT = 6.0  # s of sim time
 CAMERA_SCALE = 0.35  # belly camera width / frame width
 CAPTION_EVENTS = ("[FLIGHT] Turning to the landing plane",)  # flight events shown
 CHASE_DISTANCE = 4.0  # m
 CHASE_ELEVATION = -20.0  # deg (the viewer's)
 CHASE_AZIMUTH_FROM_HEADING = 60.0  # deg: across the jump (90), a little from behind
+# --compare-draw-back: the same hop with the full and the smallest spring
+# draw-back side by side, from a fixed camera looking at the jump from the side.
+SIDE_DISTANCE = 27.0  # m
+SIDE_ELEVATION = -5.0  # deg
+SIDE_LOOKAT_HEIGHT = 9.5  # m above the spawn (the full hop peaks ~18 m up)
+TRAIL_RADIUS = 0.06  # m
 SCENE_GEOMS = 20000  # model geoms + overlays (the landing map draws thousands of tiles)
 
 PHASE_COLOURS = {
@@ -185,6 +199,8 @@ def hud_lines(simulation: JumperSimulation, rate: float = 1.0) -> list[tuple[str
         left = sim.time_to_impact()
         if left is not None and left > 0.0:
             rows.append(("Impact in", f"{left:.2f} s"))
+    rows.append(("Spring", f"drawn back {sim.draw_back * 1000:.0f} of "
+                           f"{sim.full_draw_back * 1000:.0f} mm"))
     w = sim.read_wheel_speeds()
     rows.append(("Wheels", "  ".join(f"{a} {v / (2.0 * math.pi):+5.1f}"
                                       for a, v in zip("xyz", (w.x, w.y, w.z))) + " rev/s"))
@@ -232,6 +248,28 @@ def draw_hud(image: Image.Image, phase: FlightPhase, rows: list[tuple[str, str]]
                                fill=(0, 0, 0, 165))
         draw.text((margin + pad, y + s(8)), text, font=value, fill=(255, 255, 255))
         y += s(42) + s(8)
+
+
+def draw_title(image: Image.Image, text: str, scale: float = 1.0) -> None:
+    """A title, bottom centre, in place."""
+    draw = ImageDraw.Draw(image, "RGBA")
+    s = lambda v: int(round(v * scale))
+    title, pad = font(s(30), bold=True), s(16)
+    w = draw.textlength(text, font=title)
+    x, y = (image.width - w) / 2, image.height - s(24) - s(52)
+    draw.rounded_rectangle((x - pad, y, x + w + pad, y + s(52)), s(12), fill=(0, 0, 0, 165))
+    draw.text((x, y + s(9)), text, font=title, fill=(255, 255, 255))
+
+
+def draw_trail(scene: mujoco.MjvScene, points: Sequence[np.ndarray],
+               radius: float = TRAIL_RADIUS) -> None:
+    """The base's path as small spheres (every other frame's position)."""
+    for point in points[::2]:
+        if (geom := _add_geom(scene)) is None:
+            return
+        mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_SPHERE, np.array([radius, 0.0, 0.0]),
+                            np.asarray(point, dtype=float), np.eye(3).ravel(),
+                            np.array([1.0, 0.85, 0.2, 1.0], dtype=np.float32))
 
 
 def paste_camera(image: Image.Image, view: np.ndarray, scale: float = 1.0) -> None:
@@ -286,8 +324,12 @@ class Film:
                  belly_camera: bool = True, camera_scale: float = CAMERA_SCALE,
                  hud: bool = True, show_landing_map: bool = False,
                  azimuth: float = 135.0, elevation: float = CHASE_ELEVATION,
-                 distance: float = CHASE_DISTANCE) -> None:
+                 distance: float = CHASE_DISTANCE, lookat: Sequence[float] | None = None,
+                 trail: bool = False, title: str | None = None) -> None:
         self.simulation = simulation
+        self.lookat = None if lookat is None else np.asarray(lookat, dtype=float)  # None: follow
+        self.title = title
+        self.trail: list[np.ndarray] | None = [] if trail else None  # base path from the jump
         model = simulation.model
         self.width, self.height = width, height
         self.hud, self.show_landing_map = hud, show_landing_map
@@ -310,9 +352,14 @@ class Film:
 
     def frame(self, rate: float = 1.0) -> np.ndarray:
         sim = self.simulation
-        self.camera.lookat[:] = sim.data.xpos[self.base]
+        base = sim.data.xpos[self.base]
+        self.camera.lookat[:] = base if self.lookat is None else self.lookat
         self.renderer.update_scene(sim.data, camera=self.camera)
         scene = self.renderer.scene
+        if self.trail is not None:
+            if self.jumped or self.trail:
+                self.trail.append(base.copy())
+            draw_trail(scene, self.trail)
         draw_landing_plane(scene, sim)
         draw_flight_target(scene, sim)
         draw_target_scan(scene, sim)
@@ -327,6 +374,8 @@ class Film:
             if not self.jumped and (note := target_note(sim)) is not None:
                 notes = [note, *notes]
             draw_hud(image, sim.phase, hud_lines(sim, rate), notes, self.scale)
+        if self.title is not None:
+            draw_title(image, self.title, self.scale)
         return np.asarray(image)
 
     def close(self) -> None:
@@ -335,37 +384,89 @@ class Film:
             self.belly.close()
 
 
-def film_hop(simulation: JumperSimulation, film: Film, writer, fps: float = FPS,
-             jump_at: float = JUMP_AT, after_settle: float = AFTER_SETTLE,
-             max_time: float = MAX_TIME, slow_descent: float | None = None) -> None:
-    """Jump at ``jump_at`` and film until ``after_settle`` s after the robot
-    is back in GROUND (or ``max_time``), a frame every ``rate / fps``
-    simulated seconds; ``writer.write`` gets each frame."""
-    data = simulation.data
-    clock = FrameClock(fps, float(data.time))
-    jumped, flew, ground_since = False, False, None
-    while True:
-        while data.time < clock.due - 1e-9:
-            if not jumped and data.time >= jump_at:
-                jumped = film.jumped = True
-                film.captions.add(simulation.handle_key("space"))
+class HopRunner:
+    """Steps a simulation through its hops for a film: jump at ``jump_at``;
+    with ``hops`` > 1, after each landing the legs lean the robot towards
+    the target again and it jumps ``aim_pause`` s after they report it (the
+    jump aim's "[AIM]" event, or ``AIM_TIMEOUT`` s after the landing
+    without one). Passes the flight events to ``film.captions``."""
+
+    def __init__(self, simulation: JumperSimulation, film, jump_at: float = JUMP_AT,
+                 hops: int = 1, aim_pause: float = AIM_PAUSE) -> None:
+        self.simulation, self.film = simulation, film
+        self.hops, self.aim_pause = hops, aim_pause
+        self.jumps, self.next_jump, self.flying, self.landed_at = 0, jump_at, False, None
+
+    def advance(self, until: float) -> None:
+        """Step until the simulated time reaches ``until``."""
+        simulation, film, data = self.simulation, self.film, self.simulation.data
+        while data.time < until - 1e-9:
+            if self.next_jump is not None and data.time >= self.next_jump:
+                self.next_jump, self.landed_at = None, None
+                if getattr(simulation, "tipped", False):
+                    self.hops = self.jumps  # can't jump while tipped over: film the end
+                    self.landed_at = float(data.time)
+                else:
+                    self.jumps += 1
+                    self.flying = film.jumped = True
+                    film.captions.add(simulation.handle_key("space"))
             airborne = simulation.estimated_airborne
             simulation.step()
             if airborne and not simulation.estimated_airborne:
                 film.captions.clear()  # touchdown: the flight's notes are done
+            if self.flying and simulation.phase is FlightPhase.GROUND:
+                self.flying, self.landed_at = False, float(data.time)
+                if self.jumps < self.hops:
+                    film.jumped = False  # the target note again while it re-aims
             for event in simulation.flight_events:
+                if (event.startswith(AIM_EVENT) and self.landed_at is not None
+                        and self.jumps < self.hops and self.next_jump is None):
+                    self.next_jump = float(data.time) + self.aim_pause
                 film.captions.add(event)
             simulation.flight_events.clear()
+            if (self.landed_at is not None and self.jumps < self.hops
+                    and self.next_jump is None and data.time - self.landed_at >= AIM_TIMEOUT):
+                self.next_jump = float(data.time)
+
+    def settled(self, after_settle: float) -> bool:
+        """All hops done and ``after_settle`` s back in GROUND since the last."""
+        return (self.landed_at is not None and self.jumps >= self.hops
+                and self.simulation.data.time - self.landed_at >= after_settle)
+
+
+def film_hop(simulation: JumperSimulation, film: Film, writer, fps: float = FPS,
+             jump_at: float = JUMP_AT, after_settle: float = AFTER_SETTLE,
+             max_time: float = MAX_TIME, slow_descent: float | None = None,
+             hops: int = 1, aim_pause: float = AIM_PAUSE) -> None:
+    """Film ``hops`` jumps (``HopRunner``) until ``after_settle`` s after the
+    last landing (back in GROUND) or ``max_time``, a frame every
+    ``rate / fps`` simulated seconds; ``writer.write`` gets each frame."""
+    data = simulation.data
+    clock = FrameClock(fps, float(data.time))
+    runner = HopRunner(simulation, film, jump_at, hops, aim_pause)
+    while True:
+        runner.advance(clock.due)
         rate = 1.0 if slow_descent is None else time_rate(simulation, slow_descent)
         writer.write(film.frame(rate))
         clock.advance(rate)
-        if jumped and simulation.phase is not FlightPhase.GROUND:
-            flew, ground_since = True, None
-        elif flew and ground_since is None:
-            ground_since = float(data.time)
-        if ground_since is not None and data.time - ground_since >= after_settle:
+        if runner.settled(after_settle) or data.time >= max_time:
             return
-        if data.time >= max_time:
+
+
+def film_side_by_side(simulations: Sequence[JumperSimulation], films: Sequence[Film], writer,
+                      fps: float = FPS, jump_at: float = JUMP_AT,
+                      after_settle: float = AFTER_SETTLE, max_time: float = MAX_TIME) -> None:
+    """The same hop in several simulations, in step: each frame is their
+    films' frames side by side, until all have settled (or ``max_time``)."""
+    start = float(simulations[0].data.time)
+    clock = FrameClock(fps, start)
+    runners = [HopRunner(sim, film, jump_at) for sim, film in zip(simulations, films, strict=True)]
+    while True:
+        for runner in runners:
+            runner.advance(clock.due)
+        writer.write(np.hstack([film.frame() for film in films]))
+        clock.advance(1.0)
+        if all(r.settled(after_settle) for r in runners) or clock.due - 1.0 / fps >= max_time:
             return
 
 
@@ -383,10 +484,21 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jump-at", type=float, default=JUMP_AT, metavar="S",
                         help=f"jump at this sim time (default {JUMP_AT:g} s)")
     parser.add_argument("--after-settle", type=float, default=AFTER_SETTLE, metavar="S")
+    parser.add_argument("--hops", type=int, default=1, metavar="N",
+                        help="jump N times: after each landing the legs lean the robot "
+                        "towards the target again before the next jump (default 1)")
+    parser.add_argument("--aim-pause", type=float, default=AIM_PAUSE, metavar="S",
+                        help="jump this long after the legs report the lean (default "
+                        f"{AIM_PAUSE:g} s)")
     parser.add_argument("--max-time", type=float, default=MAX_TIME, metavar="S")
     parser.add_argument("--fps", type=float, default=FPS)
     parser.add_argument("--size", type=int, nargs=2, default=(WIDTH, HEIGHT),
                         metavar=("W", "H"))
+    parser.add_argument("--draw-back", type=float, default=None, metavar="MM",
+                        help="spring draw-back in mm (default: the full stroke)")
+    parser.add_argument("--compare-draw-back", action="store_true",
+                        help="the same hop with the full and the smallest draw-back side by "
+                        "side, from a fixed camera at the side of the jump")
     parser.add_argument("--slow-descent", type=float, nargs="?", const=SLOW_DESCENT_RATE,
                         default=None, metavar="RATE",
                         help=f"video at RATE x real time from the apex to the impact "
@@ -414,37 +526,79 @@ def main(argv: Sequence[str] | None = None) -> int:
     width, height = args.size
     if width % 2 or height % 2:
         parser.error("--size must be even (H.264)")
+    if args.hops < 1:
+        parser.error("--hops must be at least 1")
     if args.slow_descent is not None and not 0.0 < args.slow_descent <= 1.0:
         parser.error("--slow-descent must be in (0, 1]")
-    model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
-    data = mujoco.MjData(model)
+    if args.compare_draw_back and args.slow_descent is not None:
+        parser.error("--compare-draw-back has no slow motion")
+    if args.compare_draw_back and width % 4:
+        parser.error("--compare-draw-back needs a --size width divisible by 4 (two even panels)")
     fraction = args.lidar_fraction
     if fraction is None:
         fraction = 1.0 if gpu_available() else 0.1
     target = None if args.no_target else tuple(args.track_target)
+    path = args.out / f"{args.label}.mp4"
     with tempfile.TemporaryDirectory() as scratch:
-        scan = PointCloudRecorder(Path(scratch) / "scan.ply")  # for the lidar sample overlay
-        simulation = JumperSimulation(model, data, args.controller, track_target=target,
-                                      target_scan=scan,
-                                      lidar=replace(LIVOX_MID360, point_fraction=fraction))
-        scan.start_run()
-        if args.earth:
-            simulation.handle_key("backspace")
-        root = model.jnt_qposadr[simulation.ids.root_joint]
-        start = data.qpos[root : root + 2]
-        azimuth = args.azimuth if args.azimuth is not None else chase_azimuth(start, target)
-        film = Film(simulation, width, height, belly_camera=not args.no_camera,
-                    camera_scale=args.camera_scale, hud=not args.no_hud,
-                    show_landing_map=args.show_landing_map, azimuth=azimuth,
-                    elevation=args.elevation, distance=args.distance)
-        path = args.out / f"{args.label}.mp4"
-        writer = VideoWriter(path, width, height, args.fps)
+        def simulation_for(name: str, draw_back: float | None) -> JumperSimulation:
+            model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))  # own model: the latch stop
+            scan = PointCloudRecorder(Path(scratch) / f"{name}.ply")  # for the lidar sample overlay
+            simulation = JumperSimulation(model, mujoco.MjData(model),
+                                          args.controller, track_target=target, target_scan=scan,
+                                          lidar=replace(LIVOX_MID360, point_fraction=fraction),
+                                          draw_back=draw_back)
+            scan.start_run()
+            if args.earth:
+                simulation.handle_key("backspace")
+            return simulation
+
+        films: list[Film] = []
         try:
-            film_hop(simulation, film, writer, args.fps, args.jump_at, args.after_settle,
-                     args.max_time, args.slow_descent)
+            if args.compare_draw_back:
+                full = simulation_for("full", None)
+                smallest = simulation_for("smallest", full.min_draw_back)
+                simulations = [full, smallest]
+                root = full.model.jnt_qposadr[full.ids.root_joint]
+                start = full.data.qpos[root : root + 3].copy()
+                heading = 0.0 if target is None else math.atan2(target[1] - start[1],
+                                                                 target[0] - start[0])
+                reach = 5.0 if target is None else 0.5 * math.hypot(target[0] - start[0],
+                                                                     target[1] - start[1])
+                lookat = (start[0] + reach * math.cos(heading), start[1] + reach * math.sin(heading),
+                          start[2] + SIDE_LOOKAT_HEIGHT)
+                azimuth = args.azimuth if args.azimuth is not None else math.degrees(heading) + 90.0
+                for sim, title in ((full, "Full draw-back"), (smallest, "Smallest draw-back")):
+                    films.append(Film(sim, width // 2, height, belly_camera=False,
+                                      hud=not args.no_hud, azimuth=azimuth,
+                                      elevation=SIDE_ELEVATION, distance=SIDE_DISTANCE,
+                                      lookat=lookat, trail=True,
+                                      title=f"{title}: {sim.draw_back * 1000:.0f} mm"))
+            else:
+                draw_back = None if args.draw_back is None else args.draw_back / 1000.0
+                simulations = [simulation_for("hop", draw_back)]
+                sim = simulations[0]
+                root = sim.model.jnt_qposadr[sim.ids.root_joint]
+                start = sim.data.qpos[root : root + 2]
+                azimuth = args.azimuth if args.azimuth is not None else chase_azimuth(start, target)
+                films.append(Film(sim, width, height, belly_camera=not args.no_camera,
+                                  camera_scale=args.camera_scale, hud=not args.no_hud,
+                                  show_landing_map=args.show_landing_map, azimuth=azimuth,
+                                  elevation=args.elevation, distance=args.distance))
+            writer = VideoWriter(path, width, height, args.fps)
+            try:
+                if args.compare_draw_back:
+                    film_side_by_side(simulations, films, writer, args.fps, args.jump_at,
+                                      args.after_settle, args.max_time)
+                else:
+                    film_hop(simulations[0], films[0], writer, args.fps, args.jump_at,
+                             args.after_settle, args.max_time, args.slow_descent, args.hops,
+                             args.aim_pause)
+            finally:
+                writer.close()
         finally:
-            writer.close()
-            film.close()
+            for film in films:
+                film.close()
+    data = simulations[0].data
     print(f"{writer.frames} frames ({writer.frames / args.fps:.1f} s of video, "
           f"{float(data.time):.1f} s simulated) -> {path}")
     return 0
