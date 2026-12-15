@@ -172,9 +172,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not model_path.is_file():
         raise FileNotFoundError(f"MuJoCo model not found: {model_path}")
     heightfield_path = model_path.parent / "terrain_height.bin"
-    if model_path == MODEL_PATH.resolve() and not heightfield_path.is_file():
+    terrain_paths = (heightfield_path, model_path.parent / "terrain.xml")
+    missing_terrain_paths = [path for path in terrain_paths if not path.is_file()]
+    if model_path == MODEL_PATH.resolve() and missing_terrain_paths:
         raise FileNotFoundError(
-            f"Terrain heightfield not found: {heightfield_path}. "
+            f"Terrain not found: {', '.join(map(str, missing_terrain_paths))}. "
             f"Extract {heightfield_path.with_name('moon-surface.zip')} into "
             f"build/Testing/Temporary/moon-surface and run "
             f"'{Path('.venv/bin/python')} build/convert_terrain.py'."

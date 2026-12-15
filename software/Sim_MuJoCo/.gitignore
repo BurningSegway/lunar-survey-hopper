@@ -1,10 +1,19 @@
-/\.venv/
+/.venv
 __pycache__/
 *.py[cod]
 pointclouds/
 # Generated terrain (build/convert_terrain.py) and the extracted moon-surface
 # source; the trimmed download build/moon-surface.zip is tracked with Git LFS.
 build/terrain_height.bin
+# Generated cave (build/convert_cave.py) from the downloaded scan in build/Testing/
+build/cave.obj
+build/cave_shell.xml
+build/cave_ground.xml
+# Terrain include (convert_usd.py, or convert_cave.py --terrain with its files)
+build/terrain.xml
+build/terrain_cave.obj
+build/cave_map.obj
+build/terrain_height_*.bin
 build/Testing/
 # Model dumps saved by the MuJoCo viewer
 *.mjb
