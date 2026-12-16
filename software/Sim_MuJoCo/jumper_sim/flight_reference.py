@@ -6,29 +6,25 @@
   in the middle of the side-mounted lidar's field of view) is pointed at a
   target point and keeps tracking it as the robot moves. The target is set
   as a ground position (x, y); the tracked point is ``aim_height`` above the
-  ground there, so it is never in the air or buried. The required tilt is
-  capped at ``max_track_tilt``; heading stays at the yaw reference.
-* DESCENT: tracking goes on for ``descent_track_fraction`` (half) of the
-  time from lift-off to apex -- the descent takes about as long as the ascent
-  (to be replaced by a criterion from the predicted landing spot). Then the
-  reference moves back towards level (the xy plane). As soon as
-  the ground at the predicted landing spot has been fitted, the landing-plane
-  reference from :class:`~jumper_sim.landing_reference.LandingReference`
-  takes over -- that filter starts at "level" and only receives fits during
-  descent, so "level until the landing spot is seen, then its plane" falls
-  out of it directly. It keeps updating until the moment of impact
-  (LANDING too), so the robot keeps aligning with the ground to the end.
-* Heading in flight (ASCENT and DESCENT; the tracking axis, body -z, is
-  not affected by it), for a lidar tilted off body -z towards body +x:
-  with ``face_travel`` the robot turns so body +x faces its horizontal
-  velocity, so the lidar looks ahead to where it will land; with ``spin``
-  it turns slowly (``spin_rate``) instead, sweeping the lidar round a cone,
-  and stops once the predicted touchdown is within ``spin_stop_time``.
-  Turns are limited to ``turn_rate`` and ``turn_acceleration``; in LANDING
-  the turn stops and the heading reached is kept.
-* The commanded reference never jumps: it slews towards the desired one at
-  ``slew_rate`` (also at lift-off, starting from the attitude the robot left
-  the ground with), so the controller is not hit with large reference steps.
+  ground there, so it is never in the air or buried. The tilt is not
+  capped (user's choice, 2026-11-30; it was 60 deg); heading stays at the
+  yaw reference (see :func:`look_at_quaternion` beyond ``heading_tilt``).
+* DESCENT: tracking goes on until the turn to the landing reference is
+  due: until the time left to impact is no more than the time the turn
+  takes, ``turn_time`` = ``turn_time_base`` + ``turn_time_per_degree`` x the
+  angle from the current attitude to the landing reference (measured with
+  the flight LQR, see the config). Then the reference turns to the
+  landing-plane reference from :class:`~jumper_sim.landing_reference.LandingPlane`
+  -- it starts at "level" and only receives fits during descent, so "level
+  until the landing spot is seen, then its plane" falls out of it directly.
+  It keeps updating until the moment of impact (LANDING too), so the robot
+  keeps aligning with the ground to the end. Without a time to impact, the
+  target is tracked until LANDING (touchdown near).
+* Heading in flight: the yaw reference (the lift-off heading) throughout.
+* The commanded reference is the desired one, with no rate limit: only the
+  controller limits how fast the robot turns (user's choice, 2026-12-07; it
+  used to slew at 180 deg/s, which made landing turns under ~50 deg faster
+  and larger ones slower, see README "Hop phases and attitude reference").
 
 Pure numpy; meant to run unchanged on the robot.
 """
@@ -42,33 +38,32 @@ import math
 import numpy as np
 
 from .flight_phase import FlightPhase
-from .landing_reference import quaternion_to_matrix, tilted_reference_quaternion
+from .landing_reference import matrix_to_quaternion, quaternion_to_matrix, tilted_reference_quaternion
 
 Quaternion = tuple[float, float, float, float]
 
 
 @dataclass(frozen=True)
 class FlightReferenceConfig:
-    max_track_tilt: float = math.radians(60.0)  # cap on tilt while tracking
-    slew_rate: float = math.radians(180.0)  # rad/s, max reference rotation rate
+    # Tilt up to which the tracking reference keeps the heading by projection;
+    # beyond it the frame tilts on without twist (look_at_quaternion).
+    heading_tilt: float = math.radians(60.0)
     # Default target when none is set: this far ahead of the take-off point
     # along the heading.
     default_target_distance: float = 3.0  # m
     # Tracked point above the ground at the target: the middle of the 0.3 m
     # target object.
     aim_height: float = 0.15  # m
-    # Keep tracking into the descent for this fraction of the ascent's time.
-    descent_track_fraction: float = 0.5
+    # Time to turn to the landing reference: base + per_degree * angle [deg].
+    # Measured with the flight LQR (benchmarks/turn_rate_benchmark, z axis,
+    # 10-80 deg reference steps both ways, time until within 2 deg; fitted
+    # line raised so no measured step is slower; 2026-11-26).
+    turn_time_base: float = 0.59  # s
+    turn_time_per_degree: float = 0.0039  # s/deg
+    # Extra time before the turn is due, for the time to impact's error.
+    turn_time_margin: float = 0.0  # s
     # Without a ground height, the ground is taken as the take-off ground.
     standing_height: float = 0.27  # m, body origin above the ground when standing
-    # Heading in flight (neither: hold the lift-off heading).
-    face_travel: bool = False  # body +x towards the horizontal velocity
-    spin: bool = False  # slow spin instead
-    spin_rate: float = math.radians(45.0)  # rad/s, 8 s a turn
-    spin_stop_time: float = 1.0  # s before the predicted touchdown: stopped
-    turn_rate: float = math.radians(90.0)  # rad/s, max turn rate to face travel
-    turn_acceleration: float = math.radians(90.0)  # rad/s^2
-    min_travel_speed: float = 0.2  # m/s, slower: no travel direction
 
 GroundHeight = Callable[[float, float], float]  # terrain height [m] at (x, y)
 
@@ -77,10 +72,18 @@ def look_at_quaternion(
     sensor_position: np.ndarray,
     target: np.ndarray,
     yaw_reference: float,
-    max_tilt: float,
+    heading_tilt: float = math.radians(60.0),
 ) -> Quaternion:
     """Attitude whose -z axis points from ``sensor_position`` at ``target``,
-    tilt from vertical capped at ``max_tilt``, heading kept."""
+    at any tilt, heading kept.
+
+    Up to ``heading_tilt`` the heading is projected perpendicular to the
+    axis (:func:`tilted_reference_quaternion`, as for the landing plane).
+    That frame is singular where the axis lies along the heading (90 deg
+    tilt), so beyond ``heading_tilt`` the frame at ``heading_tilt`` in the
+    same direction is tilted on about the horizontal axis, without twist:
+    continuous at ``heading_tilt``, singular only with the target straight
+    overhead."""
     z_axis = np.asarray(sensor_position, float) - np.asarray(target, float)
     norm = float(np.linalg.norm(z_axis))
     if norm < 1e-6:
@@ -88,20 +91,33 @@ def look_at_quaternion(
     else:
         z_axis = z_axis / norm
     tilt = math.acos(max(-1.0, min(1.0, float(z_axis[2]))))
-    if tilt > max_tilt:
-        horizontal = z_axis[:2]
-        h_norm = float(np.linalg.norm(horizontal))
-        direction = horizontal / h_norm if h_norm > 1e-9 else np.array([1.0, 0.0])
-        z_axis = np.array([
-            direction[0] * math.sin(max_tilt),
-            direction[1] * math.sin(max_tilt),
-            math.cos(max_tilt),
-        ])
-    return tilted_reference_quaternion(z_axis, yaw_reference)
+    if tilt <= heading_tilt:
+        return tilted_reference_quaternion(z_axis, yaw_reference)
+    horizontal = z_axis[:2]
+    h_norm = float(np.linalg.norm(horizontal))
+    direction = horizontal / h_norm if h_norm > 1e-9 else np.array([1.0, 0.0])
+    z_limit = np.array([direction[0] * math.sin(heading_tilt),
+                        direction[1] * math.sin(heading_tilt),
+                        math.cos(heading_tilt)])
+    frame = quaternion_to_matrix(tilted_reference_quaternion(z_limit, yaw_reference))
+    axis = np.array([-direction[1], direction[0], 0.0])  # z x direction: tilts z towards it
+    angle = tilt - heading_tilt
+    k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    rotation = np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+    return matrix_to_quaternion(rotation @ frame)
+
+
+def attitude_angle(q1: Quaternion, q2: Quaternion) -> float:
+    """Angle [deg] of the rotation between two attitudes."""
+    dot = abs(float(np.dot(np.asarray(q1, float), np.asarray(q2, float))))
+    return math.degrees(2.0 * math.acos(min(1.0, dot)))
 
 
 def slew_quaternion(current: Quaternion, desired: Quaternion, max_angle: float) -> Quaternion:
-    """Rotate ``current`` towards ``desired`` by at most ``max_angle`` [rad]."""
+    """Rotate ``current`` towards ``desired`` by at most ``max_angle`` [rad].
+
+    The hop reference no longer slews (2026-12-07); the turn-rate benchmark's
+    ``--slew`` uses this to reproduce it."""
     q0 = np.asarray(current, float)
     q1 = np.asarray(desired, float)
     dot = float(q0 @ q1)
@@ -143,10 +159,9 @@ class FlightReference:
         self.active_target: np.ndarray | None = None
         self.commanded: Quaternion = (1.0, 0.0, 0.0, 0.0)
         self.tracking = False
-        self.heading_offset = 0.0  # rad, heading turned since lift-off
-        self.heading_rate = 0.0  # rad/s, current turn rate
-        self.ascent_time = 0.0  # s, lift-off to apex
-        self.descent_time = 0.0  # s, since apex
+        self.landing_turn = False  # the turn to the landing reference has started
+        # (angle [deg], time to impact [s]) when it started
+        self.landing_turn_start: tuple[float, float] | None = None
 
     def set_target(self, target: tuple[float, float] | None) -> None:
         """Track ``aim_height`` above the ground at ``target`` (x, y)."""
@@ -167,40 +182,49 @@ class FlightReference:
 
     def start_flight(self, attitude: Quaternion, position: np.ndarray, heading: float,
                      track: bool) -> None:
-        """Called at lift-off; ``track`` is True for flights started by a jump."""
+        """Called at lift-off; ``track`` is True for flights started by a jump.
+
+        ``attitude`` is held in TAKEOFF: on a jump the attitude at the jump
+        command (before the push turned the body), on a bounce the attitude
+        at lift-off.
+        """
         self.commanded = tuple(float(v) for v in attitude)
         self.tracking = track
-        self.heading_offset = 0.0
-        self.heading_rate = 0.0
-        self.ascent_time = 0.0
-        self.descent_time = 0.0
+        self.landing_turn = False
+        self.landing_turn_start = None
         if track:
             self.active_target = (
                 self.target_setting.copy() if self.target_setting is not None
                 else self.aim_point(default_target(position, heading, self.config), position)
             )
 
+    def turn_time(self, angle_deg: float) -> float:
+        """Time [s] to turn by ``angle_deg`` and settle within 2 deg."""
+        return self.config.turn_time_base + self.config.turn_time_per_degree * angle_deg
+
     def update(self, phase: FlightPhase, sensor_position: np.ndarray, yaw_reference: float,
-               landing_reference: Callable[[float], Quaternion], dt: float,
-               touchdown_in: float | None = None,
-               velocity: np.ndarray | None = None) -> Quaternion:
+               landing_reference: Callable[[float], Quaternion],
+               attitude: Quaternion | None = None,
+               time_to_impact: float | None = None) -> Quaternion:
         """``landing_reference(yaw)``: the landing attitude with that heading;
-        ``touchdown_in``: predicted time to touchdown [s] (None: unknown);
-        ``velocity``: the robot's (world) velocity, for ``face_travel``."""
-        if phase in (FlightPhase.TAKEOFF, FlightPhase.ASCENT):
-            self.ascent_time += dt
-        elif phase is FlightPhase.DESCENT:
-            self.descent_time += dt
+        ``attitude``: the robot's; ``time_to_impact`` [s]: predicted (None:
+        not known yet)."""
         if phase is FlightPhase.TAKEOFF:
-            return self.commanded  # hold the lift-off attitude until clear of the ground
-        self._update_heading(phase, dt, yaw_reference, touchdown_in, velocity)
-        yaw = yaw_reference + self.heading_offset
+            return self.commanded  # hold the start_flight attitude until clear of the ground
+        yaw = yaw_reference
+        landing = landing_reference(yaw)  # level until the landing spot is seen, then its plane
+        if (phase is FlightPhase.DESCENT and self.tracking and not self.landing_turn
+                and attitude is not None and time_to_impact is not None):
+            angle = attitude_angle(attitude, landing)
+            if time_to_impact <= self.turn_time(angle) + self.config.turn_time_margin:
+                self.landing_turn = True
+                self.landing_turn_start = (angle, time_to_impact)
         if self.tracking_target(phase):
             desired = look_at_quaternion(sensor_position, self.active_target, yaw,
-                                         self.config.max_track_tilt)
-        else:  # DESCENT, LANDING
-            desired = landing_reference(yaw)  # level until the landing spot is seen, then its plane
-        self.commanded = slew_quaternion(self.commanded, desired, self.config.slew_rate * dt)
+                                         self.config.heading_tilt)
+        else:  # DESCENT once the landing turn is due, LANDING
+            desired = landing
+        self.commanded = tuple(float(v) for v in desired)
         return self.commanded
 
     def tracking_target(self, phase: FlightPhase) -> bool:
@@ -209,28 +233,7 @@ class FlightReference:
             return False
         if phase is FlightPhase.ASCENT:
             return True
-        return (phase is FlightPhase.DESCENT
-                and self.descent_time < self.config.descent_track_fraction * self.ascent_time)
-
-    def _update_heading(self, phase: FlightPhase, dt: float, yaw_reference: float,
-                        touchdown_in: float | None, velocity: np.ndarray | None) -> None:
-        config = self.config
-        wanted = 0.0
-        if phase in (FlightPhase.ASCENT, FlightPhase.DESCENT):
-            if config.spin:
-                if touchdown_in is None or touchdown_in > config.spin_stop_time:
-                    wanted = config.spin_rate
-            elif (config.face_travel and velocity is not None
-                  and math.hypot(velocity[0], velocity[1]) > config.min_travel_speed):
-                error = math.atan2(velocity[1], velocity[0]) - (yaw_reference + self.heading_offset)
-                error = math.atan2(math.sin(error), math.cos(error))
-                # Fastest turn that can still stop on the heading.
-                wanted = math.copysign(
-                    min(config.turn_rate, math.sqrt(2.0 * config.turn_acceleration * abs(error))),
-                    error)
-        step = config.turn_acceleration * dt
-        self.heading_rate += max(-step, min(step, wanted - self.heading_rate))
-        self.heading_offset += self.heading_rate * dt
+        return phase is FlightPhase.DESCENT and not self.landing_turn
 
     def axis_target_angle(self, attitude: Quaternion, sensor_position: np.ndarray) -> float:
         """Angle [rad] between body -z and the target direction."""

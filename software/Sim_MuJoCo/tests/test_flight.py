@@ -7,12 +7,13 @@ from jumper_sim.flight_phase import FlightPhase, FlightPhaseDetector, VerticalVe
 from jumper_sim.flight_reference import (
     FlightReference,
     FlightReferenceConfig,
+    attitude_angle,
     default_target,
     look_at_quaternion,
     slew_quaternion,
 )
 from jumper_sim.jump_aim import JumpAim, JumpAimConfig, lean_angle
-from jumper_sim.landing_reference import quaternion_to_matrix
+from jumper_sim.landing_reference import quaternion_to_matrix, tilted_reference_quaternion
 
 G = 9.81
 DT = 0.001
@@ -67,6 +68,22 @@ class FlightPhaseTests(unittest.TestCase):
         for _ in range(200):
             detector.update(np.array([0.0, 0.0, G]), LEVEL, G, DT, True, body_rate=np.zeros(3))
         self.assertIs(detector.phase, FlightPhase.GROUND)
+
+    def test_standing_still_settles_whatever_the_contact_input(self) -> None:
+        # A landing the contact estimate missed: still ~1 g, no rotation.
+        detector = FlightPhaseDetector()
+        detector.phase = FlightPhase.LANDING
+        steps = 0
+        while detector.phase is FlightPhase.LANDING and steps < 1000:
+            detector.update(np.array([0.0, 0.0, G]), LEVEL, G, DT, False, body_rate=np.zeros(3))
+            steps += 1
+        self.assertIs(detector.phase, FlightPhase.GROUND)
+        self.assertAlmostEqual(steps * DT, detector.config.settle_time, delta=2 * DT)
+        # Free fall is never still.
+        detector.phase = FlightPhase.LANDING
+        for _ in range(2000):
+            detector.update(np.zeros(3), LEVEL, G, DT, False, body_rate=np.zeros(3))
+        self.assertIs(detector.phase, FlightPhase.LANDING)
 
     def test_rocking_robot_is_not_settled(self) -> None:
         detector = FlightPhaseDetector()
@@ -134,20 +151,46 @@ class FlightReferenceTests(unittest.TestCase):
     def test_look_at_points_camera_at_target_and_keeps_heading(self) -> None:
         camera = np.array([0.0, 0.0, 3.0])
         target = np.array([1.5, -1.0, 0.0])
-        q = look_at_quaternion(camera, target, 0.4, math.radians(60))
+        q = look_at_quaternion(camera, target, 0.4)
         r = quaternion_to_matrix(q)
         to_target = (target - camera) / np.linalg.norm(target - camera)
         np.testing.assert_allclose(-r[:, 2], to_target, atol=1e-12)
         heading = math.atan2(r[1, 0], r[0, 0])
         self.assertLess(abs(math.remainder(heading - 0.4, 2 * math.pi)), math.radians(25))
 
-    def test_look_at_tilt_is_capped(self) -> None:
-        q = look_at_quaternion(np.array([0.0, 0.0, 1.0]), np.array([10.0, 0.0, 0.0]), 0.0,
-                               math.radians(60))
-        tilt = math.degrees(math.acos(quaternion_to_matrix(q)[2, 2]))
-        self.assertAlmostEqual(tilt, 60.0, places=9)
-        # Tilted towards the target (camera axis leans to +x).
-        self.assertGreater(-quaternion_to_matrix(q)[0, 2], 0.0)
+    def test_look_at_tilt_is_not_capped(self) -> None:
+        # target nearly level with the sensor, and above it: -z points at it anyway
+        for target in ((10.0, 0.0, 0.0), (10.0, 0.0, 2.0), (-3.0, 4.0, 5.0)):
+            camera = np.array([0.0, 0.0, 1.0])
+            to_target = (np.array(target) - camera) / np.linalg.norm(np.array(target) - camera)
+            r = quaternion_to_matrix(look_at_quaternion(camera, np.array(target), 0.0))
+            np.testing.assert_allclose(-r[:, 2], to_target, atol=1e-9)
+            np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-9)
+            self.assertAlmostEqual(np.linalg.det(r), 1.0, places=9)
+
+    def test_look_at_is_continuous_through_the_heading(self) -> None:
+        # The projected heading is singular where -z lies along the heading
+        # (90 deg tilt): sweep the line of sight through that direction and
+        # past heading_tilt; the reference may only move as much as the axis.
+        camera = np.array([0.0, 0.0, 0.0])
+        for yaw in (0.0, 0.7, math.pi):
+            for side in (-0.02, 0.0, 0.02):  # rad, just beside the heading's vertical plane
+                previous = None
+                for elevation in np.linspace(-80.0, 60.0, 1401):  # deg, 0.1 deg apart
+                    # target behind the heading: -z (away from it) along +heading at 0 deg
+                    e, a = math.radians(elevation), yaw + math.pi + side
+                    target = np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+                    q = look_at_quaternion(camera, target, yaw)
+                    if previous is not None:
+                        step = math.degrees(2 * math.acos(min(1.0, abs(float(np.dot(q, previous))))))
+                        self.assertLess(step, 0.5, (yaw, side, elevation))
+                    previous = q
+
+    def test_look_at_below_heading_tilt_keeps_the_projected_heading(self) -> None:
+        camera, target = np.array([0.0, 0.0, 3.0]), np.array([1.0, 1.2, 0.0])  # 27 deg tilt
+        z = (camera - target) / np.linalg.norm(camera - target)
+        np.testing.assert_allclose(look_at_quaternion(camera, target, 0.3),
+                                   tilted_reference_quaternion(z, 0.3), atol=1e-12)
 
     def test_slew_is_rate_limited_and_converges(self) -> None:
         target = (math.cos(math.radians(45)), math.sin(math.radians(45)), 0.0, 0.0)  # 90 deg
@@ -160,6 +203,15 @@ class FlightReferenceTests(unittest.TestCase):
         np.testing.assert_allclose(q, target, atol=1e-12)
         negated = tuple(-v for v in target)
         np.testing.assert_allclose(slew_quaternion(target, negated, 0.01), target, atol=1e-12)
+
+    def test_reference_goes_straight_to_the_desired_attitude(self) -> None:
+        # No rate limit (2026-12-07): the turn to the landing plane is one step.
+        reference = FlightReference(FlightReferenceConfig(), target=(2.0, 0.0))
+        reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
+        camera = np.array([0.0, 0.0, 2.0])
+        tilted = (math.cos(math.radians(30)), math.sin(math.radians(30)), 0.0, 0.0)  # 60 deg
+        q = reference.update(FlightPhase.LANDING, camera, 0.0, lambda yaw: tilted)
+        np.testing.assert_allclose(q, tilted, atol=1e-12)
 
     def test_default_target_is_ahead_of_take_off(self) -> None:
         config = FlightReferenceConfig(default_target_distance=3.0)
@@ -192,100 +244,88 @@ class FlightReferenceTests(unittest.TestCase):
         np.testing.assert_allclose(reference.active_target, (51.0, 0.0, 24.15))
 
     def test_ascent_tracks_descent_follows_landing_reference(self) -> None:
-        reference = FlightReference(FlightReferenceConfig(slew_rate=math.radians(1e6)),
+        reference = FlightReference(FlightReferenceConfig(),
                                     target=(2.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         camera = np.array([0.0, 0.0, 2.0])
-        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL, DT)
+        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL)
         self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
         plane = (math.cos(0.05), math.sin(0.05), 0.0, 0.0)
-        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT)
+        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
+                             attitude=q, time_to_impact=0.0)  # the landing turn is due
         np.testing.assert_allclose(q, plane, atol=1e-12)
         # Flights not started by a jump (bounces) never track.
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=False)
-        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL, DT)
+        q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL)
         np.testing.assert_allclose(q, LEVEL, atol=1e-12)
 
 
-    def test_tracking_continues_for_half_the_ascent_time_into_the_descent(self) -> None:
-        reference = FlightReference(FlightReferenceConfig(slew_rate=math.radians(1e6)),
-                                    target=(2.0, 0.0))
+    def test_target_tracked_until_the_landing_turn_is_due(self) -> None:
+        config = FlightReferenceConfig()
+        reference = FlightReference(config, target=(2.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         camera = np.array([0.0, 0.0, 2.0])
         plane = (math.cos(0.05), math.sin(0.05), 0.0, 0.0)
-        for phase, duration in ((FlightPhase.TAKEOFF, 0.2), (FlightPhase.ASCENT, 1.8)):
-            for _ in range(round(duration / DT)):
-                reference.update(phase, camera, 0.0, lambda yaw: plane, DT)
-        self.assertAlmostEqual(reference.ascent_time, 2.0)
-        # 2 s up: still on the target for 1 s of the descent ...
-        for _ in range(round(0.99 / DT)):
-            q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT)
-        self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
-        # ... then the landing reference.
-        for _ in range(round(0.02 / DT)):
-            q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane, DT)
+        tracked = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: plane)
+        angle = attitude_angle(tracked, plane)
+        self.assertAlmostEqual(angle, 47.6, delta=0.1)  # 45 deg to the target, plane tilted 5.7 deg
+        turn = config.turn_time_base + config.turn_time_per_degree * angle
+        self.assertAlmostEqual(reference.turn_time(angle), turn)
+        # No time to impact yet, or more than the turn takes: still on the target.
+        for left in (None, 5.0, turn + 0.01):
+            q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
+                                 attitude=tracked, time_to_impact=left)
+            self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
+            self.assertTrue(reference.tracking_target(FlightPhase.DESCENT))
+        # As soon as the turn takes as long as the time left: the landing reference.
+        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
+                             attitude=tracked, time_to_impact=turn - 0.001)
         np.testing.assert_allclose(q, plane, atol=1e-12)
+        self.assertFalse(reference.tracking_target(FlightPhase.DESCENT))
+        self.assertAlmostEqual(reference.landing_turn_start[0], angle)
+        self.assertAlmostEqual(reference.landing_turn_start[1], turn - 0.001)
+        # It stays turned, even if a later prediction leaves more time.
+        q = reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
+                             attitude=tracked, time_to_impact=5.0)
+        np.testing.assert_allclose(q, plane, atol=1e-12)
+        # A smaller angle turns later: 0 deg needs only the base time.
+        reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
+        self.assertIsNone(reference.landing_turn_start)
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
+                         attitude=plane, time_to_impact=config.turn_time_base + 0.001)
+        self.assertTrue(reference.tracking_target(FlightPhase.DESCENT))
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: plane,
+                         attitude=plane, time_to_impact=config.turn_time_base - 0.001)
+        self.assertFalse(reference.tracking_target(FlightPhase.DESCENT))
         # LANDING (touchdown near) never tracks.
         self.assertFalse(reference.tracking_target(FlightPhase.LANDING))
 
-    def test_slow_spin_turns_the_heading_and_stops_before_touchdown(self) -> None:
-        config = FlightReferenceConfig(slew_rate=math.radians(1e6), spin=True, face_travel=True)
+    def test_turn_time_margin_starts_the_landing_turn_earlier(self) -> None:
+        config = FlightReferenceConfig(turn_time_margin=0.15)
         reference = FlightReference(config, target=(2.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
         camera = np.array([0.0, 0.0, 2.0])
-        for _ in range(int(2.0 / DT)):
-            q = reference.update(FlightPhase.ASCENT, camera, 0.0, lambda yaw: LEVEL, DT)
-        # Up to speed (ramped at 90 deg/s^2), still tracking with body -z.
-        self.assertAlmostEqual(math.degrees(reference.heading_rate), 45.0)
-        self.assertAlmostEqual(math.degrees(reference.heading_offset), 45.0 * 2.0 - 0.5 * 45.0 * 0.5,
-                               delta=0.5)
-        self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
-        # Descent: keeps spinning while touchdown is far or unknown ...
-        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL, DT, touchdown_in=3.0)
-        self.assertAlmostEqual(math.degrees(reference.heading_rate), 45.0)
-        # ... and stops within 0.5 s once it is near, keeping the heading reached.
-        for _ in range(int(0.5 / DT) + 1):
-            reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL, DT,
-                             touchdown_in=0.9)
-        self.assertEqual(reference.heading_rate, 0.0)
-        angle = reference.heading_offset
-        q = reference.update(FlightPhase.LANDING, camera, 0.3,
-                             lambda yaw: (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)), DT)
-        self.assertEqual(reference.heading_offset, angle)
-        np.testing.assert_allclose(q, (math.cos((0.3 + angle) / 2), 0.0, 0.0,
-                                       math.sin((0.3 + angle) / 2)), atol=1e-9)
-        # A new flight starts from no spin.
-        reference.start_flight(LEVEL, np.zeros(3), 0.0, track=True)
-        self.assertEqual((reference.heading_offset, reference.heading_rate), (0.0, 0.0))
+        due = config.turn_time_base + 0.15  # attitude already on the plane: 0 deg
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL,
+                         attitude=LEVEL, time_to_impact=due + 0.001)
+        self.assertTrue(reference.tracking_target(FlightPhase.DESCENT))
+        reference.update(FlightPhase.DESCENT, camera, 0.0, lambda yaw: LEVEL,
+                         attitude=LEVEL, time_to_impact=due - 0.001)
+        self.assertFalse(reference.tracking_target(FlightPhase.DESCENT))
 
-    def test_faces_the_direction_of_travel_and_stops_on_it(self) -> None:
-        config = FlightReferenceConfig(slew_rate=math.radians(1e6), face_travel=True)
-        reference = FlightReference(config, target=(2.0, 0.0))
+    def test_holds_the_lift_off_heading_in_flight(self) -> None:
+        reference = FlightReference(FlightReferenceConfig(),
+                                    target=(0.0, 0.0))
         reference.start_flight(LEVEL, np.zeros(3), 0.3, track=True)
-        camera = np.array([0.0, 0.0, 2.0])
-        velocity = np.array([-1.0, -1.0, 3.0])  # travelling towards -135 deg
-        peak = 0.0
-        for _ in range(int(4.0 / DT)):
-            q = reference.update(FlightPhase.ASCENT, camera, 0.3, lambda yaw: LEVEL, DT,
-                                 velocity=velocity)
-            peak = max(peak, abs(reference.heading_rate))
-        # Turned the short way (-152 deg), at <= 90 deg/s, and stopped there.
-        self.assertAlmostEqual(math.degrees(reference.heading_offset), -135.0 - math.degrees(0.3),
-                               delta=0.5)
-        self.assertLessEqual(math.degrees(peak), 90.0 + 1e-6)
-        self.assertLess(abs(math.degrees(reference.heading_rate)), 1.0)
-        self.assertLess(reference.axis_target_angle(q, camera), 1e-6)  # still tracking
-        # Level just before touchdown: body +x (the lidar's tilt) along the travel.
+        camera = np.array([0.0, 0.0, 2.0])  # straight above the target: no tilt
+        for _ in range(int(1.0 / DT)):
+            q = reference.update(FlightPhase.ASCENT, camera, 0.3, lambda yaw: LEVEL)
+        self.assertLess(reference.axis_target_angle(q, camera), 1e-6)
+        heading = quaternion_to_matrix(q)[:, 0]
+        self.assertAlmostEqual(math.atan2(heading[1], heading[0]), 0.3, places=6)
         q = reference.update(FlightPhase.LANDING, camera, 0.3,
-                             lambda yaw: (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)), DT,
-                             velocity=velocity)
-        x_axis = quaternion_to_matrix(q)[:, 0]
-        np.testing.assert_allclose(x_axis, (-math.sqrt(0.5), -math.sqrt(0.5), 0.0), atol=0.01)
-        # Straight up/down (no horizontal speed): holds its heading.
-        held = reference.heading_offset
-        reference.update(FlightPhase.DESCENT, camera, 0.3, lambda yaw: LEVEL, DT,
-                         velocity=np.array([0.0, 0.0, -2.0]))
-        self.assertAlmostEqual(reference.heading_offset, held, places=3)
+                             lambda yaw: (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)))
+        np.testing.assert_allclose(q, (math.cos(0.15), 0.0, 0.0, math.sin(0.15)), atol=1e-9)
 
 class JumpAimTests(unittest.TestCase):
     FEET = np.array([[0.2, 0.2, 0], [0.2, -0.2, 0], [-0.2, 0.2, 0], [-0.2, -0.2, 0]])
@@ -293,7 +333,11 @@ class JumpAimTests(unittest.TestCase):
     def test_lean_grows_with_distance_and_is_capped(self) -> None:
         config = JumpAimConfig()
         self.assertEqual(lean_angle(0.1, config), 0.0)  # no direction
-        self.assertAlmostEqual(lean_angle(1.0, config), config.min_lean, delta=math.radians(0.2))
+        # 6 deg near, 16 deg from 30 m on (doubled from 3 and 8, user's request).
+        self.assertAlmostEqual(math.degrees(config.min_lean), 6.0)
+        self.assertAlmostEqual(math.degrees(config.max_lean), 16.0)
+        self.assertAlmostEqual(lean_angle(1.0, config), config.min_lean
+                               + (config.max_lean - config.min_lean) / config.full_distance)
         self.assertAlmostEqual(lean_angle(15.0, config), (config.min_lean + config.max_lean) / 2)
         self.assertEqual(lean_angle(100.0, config), config.max_lean)
 

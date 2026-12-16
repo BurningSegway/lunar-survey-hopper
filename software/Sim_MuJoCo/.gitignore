@@ -1,14 +1,26 @@
-/\.venv/
+/.venv
 __pycache__/
 *.py[cod]
 pointclouds/
-# Generated terrain (build/convert_usd.py) and the extracted moon-surface source;
-# the trimmed download build/moon-surface.zip is tracked with Git LFS.
-build/terrain.obj
+# Generated terrain (build/convert_terrain.py) and the extracted moon-surface
+# source; the trimmed download build/moon-surface.zip is tracked with Git LFS.
 build/terrain_height.bin
-build/terrain_diffuse.png
+# Generated cave (build/convert_cave.py) from the downloaded scan in build/Testing/
+build/cave.obj
+build/cave_shell.xml
+build/cave_ground.xml
+# Terrain include (convert_usd.py, or convert_cave.py --terrain with its files)
+build/terrain.xml
+build/terrain_cave.obj
+build/terrain_height_*.bin
 build/Testing/
 # Model dumps saved by the MuJoCo viewer
 *.mjb
 # Depth screenshots saved by the MuJoCo viewer
 DepthCapture_*.png
+# Model comparison CSVs (python -m model_comparison regenerates them)
+model_comparison/results/*.csv
+# Belly camera output (python -m jumper_sim --camera-video / --camera-interval)
+camera/
+# Videos (python -m jumper_sim.film)
+videos/

@@ -6,26 +6,31 @@ differs):
 1. :class:`GroundMap` collects the jump's lidar points (world frame) in a
    coarse horizontal grid. Everything since the jump started is kept, so
    ground the lidar saw earlier in the hop counts too (its blind cone and
-   the band's edges leave parts unseen at any one moment).
+   the band's edges leave parts unseen at any one moment). Only the cells
+   near the arc's ground track are binned (``map_corridor``; the track ends
+   ``map_track_beyond`` past where the arc is back at its take-off height);
+   the other points wait until an arc (a bounce's) passes near them.
 2. :meth:`GroundMap.predict_landing` follows the robot's ballistic trajectory
-   (position, velocity, gravity) to where it first meets the mapped ground,
-   ``touchdown_clearance`` below the base.
+   (the arc latched at lift-off, :mod:`jumper_sim.trajectory`) to where it
+   first meets the mapped ground, ``touchdown_clearance`` below the base. The
+   arc is fixed, so the spot only moves if the mapped ground along it does.
 3. :func:`fit_ground_plane` fits the area-weighted "average" plane to up to
    ``max_points`` of the jump's points within ``roi_radius`` of that spot,
    with outlier rejection, and estimates how uncertain its normal is.
-4. :class:`LandingReference` fuses successive plane normals with a small
-   Kalman filter on the tilt vector (n_x, n_y): fits that are too noisy are
-   ignored, clean fits dominate, and it keeps updating until touchdown (the
-   lidar keeps seeing the spot, so the robot can still correct just before
-   impact; ``freeze_near_touchdown`` restores the old freeze). It also tells
-   when touchdown is near (it starts the LANDING phase). The tilt is clamped
-   to ``max_tilt``.
-5. :meth:`LandingReference.reference_quaternion` builds the attitude the
+4. :class:`LandingPlane` takes the newest fit as the landing plane: the map
+   keeps every point of the jump and the spot is fixed, so the newest fit
+   already holds all the data the earlier ones had (fusing them, as the
+   Kalman filter that used to be here did, only counted it again). Fits that
+   are too noisy (still far away) are ignored, and it keeps updating until
+   touchdown (``freeze_near_touchdown`` restores the old freeze). It also
+   tells when touchdown is near (it starts the LANDING phase). The tilt is
+   clamped to ``max_tilt``.
+5. :meth:`LandingPlane.reference_quaternion` builds the attitude the
    controller should hold: body z along the plane normal, heading unchanged.
 
 The points and the trajectory are in the world frame. In the simulator the
-pose and velocity are the true ones; on the robot they come from odometry /
-the state estimate.
+lidar points are placed with the true pose; on the robot that comes from
+odometry / the state estimate.
 """
 
 from __future__ import annotations
@@ -43,13 +48,19 @@ class LandingReferenceConfig:
     min_points: int = 12  # ground cells (not points) needed for a fit
     fit_period: float = 0.05  # s between fits
     map_cell: float = 0.5  # m, ground map grid for the landing prediction
+    # Only cells within this of the arc's ground track are binned during the
+    # jump (the rest wait, for a bounce's arc); None bins every point. The
+    # spot walk and the fit read cells centred within ~0.75 m of the track,
+    # so this is margin, not accuracy (user's choice: 2 m, 2026-12-02; it
+    # was 4 m).
+    map_corridor: float | None = 2.0  # m
+    # The ground track ends this far past where the arc is back at its
+    # take-off standing height (user's choice, 2026-12-02); None: it goes on.
+    map_track_beyond: float | None = 5.0  # m
     # Base height above the ground when the legs touch down: the trajectory
     # lands where the base comes this close to the mapped ground.
     touchdown_clearance: float = 0.3  # m
     max_tilt: float = math.radians(20.0)  # never ask for a steeper landing
-    prior_sigma: float = math.radians(15.0)  # trust in "level" at take-off
-    process_sigma: float = math.radians(10.0)  # tilt change per sqrt(second)
-    outlier_gate: float = 4.0  # reject fits this many sigmas from the estimate
     cell_size: float = 0.0625  # m, ground grid for area-weighted fitting
     outlier_mad_factor: float = 3.0  # cells further than this many sigmas are outliers
     min_residual_floor: float = 0.02  # m, outlier threshold floor
@@ -57,9 +68,6 @@ class LandingReferenceConfig:
     # Fits whose sensor-noise uncertainty exceeds this are ignored. Terrain
     # roughness does not count here -- it does not shrink as the robot descends.
     max_fit_sigma: float = math.radians(3.0)
-    # Successive fits see the same ground, so their roughness errors are
-    # correlated; never let the fused estimate claim more certainty than this.
-    min_reference_sigma: float = math.radians(1.0)
     # Touchdown is near (the LANDING phase starts) below this height or this
     # time to touchdown. The reference keeps updating then, unless frozen.
     near_height: float = 1.0  # m of the landing plane below the robot
@@ -107,33 +115,137 @@ def matrix_to_quaternion(r: np.ndarray) -> tuple[float, float, float, float]:
     return tuple(float(v) for v in q)
 
 
-class GroundMap:
-    """The current jump's lidar points in a horizontal grid of ``cell`` metres."""
+_CELL_RADIX = 1 << 32  # cell key i * _CELL_RADIX + j: unique for |j| < 2**31
+_TILE_CELLS = 16  # waiting points are kept in tiles of 16 x 16 cells
 
-    def __init__(self, cell: float = 0.5) -> None:
+
+class GroundMap:
+    """The current jump's lidar points in a horizontal grid of ``cell`` metres.
+
+    With a ``corridor`` (m), only the cells whose centre is within it of the
+    arc's ground track (:meth:`set_track`) are binned as the points arrive;
+    the others' points wait unbinned and are binned when a later arc (a
+    bounce's) comes near them. Binning is the map's main cost, and the map
+    is only read along the track (the landing prediction's cells and their
+    neighbours, the fit's disc around a spot on it, all within ~1.5 m), so
+    every read is what binning everything would give. A new track's waiting
+    points are binned at the next read (a settling robot latches many short
+    arcs that are never read), only from the tiles (``_TILE_CELLS``) near
+    it: a bounce's first read stays short. Cells are binned whole, and each
+    cell's points stay in arrival order: a cell's pending points all arrived
+    after its binned ones (it is binned in full whenever a read track passes
+    near it), and a tile keeps its points in arrival order. Without a
+    corridor every point is binned.
+    """
+
+    def __init__(self, cell: float = 0.5, corridor: float | None = None) -> None:
         self.cell = cell
+        self.corridor = corridor
         self.clear()
 
     def clear(self) -> None:
-        self._cells: dict[tuple[int, int], list[np.ndarray]] = {}
-        self._heights: dict[tuple[int, int], float] = {}  # cached median z per cell
+        # Cells by key i * _CELL_RADIX + j (grid indices i, j along x, y).
+        self._cells: dict[int, list[np.ndarray]] = {}
+        self._heights: dict[int, float] = {}  # cached median z per cell
+        # Points of cells off the track, unbinned, by tile (key as for cells).
+        self._pending: dict[int, list[np.ndarray]] = {}
+        self._track: tuple[np.ndarray, np.ndarray | None] | None = None
+        self._track_binned = True  # the pending points were binned for this track
         self.count = 0
+
+    @property
+    def pending_count(self) -> int:
+        """Points not binned yet (their cells are off the track so far)."""
+        return sum(len(p) for chunks in self._pending.values() for p in chunks)
+
+    def set_track(self, origin, velocity, length: float | None = None) -> None:
+        """The arc's ground track: from ``origin`` along the horizontal part
+        of ``velocity`` for ``length`` (None: without end; just ``origin``
+        for a vertical arc). The waiting points near it are binned at the
+        next read."""
+        origin = np.asarray(origin, float)[:2].copy()
+        horizontal = np.asarray(velocity, float)[:2]
+        speed = float(np.hypot(*horizontal))
+        self._track = (origin, horizontal / speed if speed > 1e-9 else None,
+                       math.inf if length is None else max(0.0, float(length)))
+        self._track_binned = False
+
+    def _bin_pending(self) -> None:
+        """Bin the waiting points near a new track (before any read)."""
+        if self._track_binned:
+            return
+        self._track_binned = True
+        if not self._pending:
+            return
+        tile = _TILE_CELLS * self.cell
+        codes = np.array(list(self._pending), dtype=np.int64)
+        centres = (np.column_stack([np.floor_divide(codes + _CELL_RADIX // 2, _CELL_RADIX),
+                                    (codes + _CELL_RADIX // 2) % _CELL_RADIX - _CELL_RADIX // 2])
+                   + 0.5) * tile
+        # A tile can hold a near cell if its centre is within the corridor
+        # plus half the tile's diagonal.
+        reach = self.corridor + tile / math.sqrt(2.0)
+        for code in codes[self._distance2(centres) <= reach * reach].tolist():
+            chunks = self._pending.pop(code)
+            self._bin(chunks[0] if len(chunks) == 1 else np.concatenate(chunks))
+
+    def _distance2(self, xy: np.ndarray) -> np.ndarray:
+        """Squared horizontal distance of ``xy`` (n x 2) to the track."""
+        origin, direction, length = self._track
+        offset = xy - origin
+        if direction is not None:
+            along = np.clip(offset @ direction, 0.0, length)
+            offset = offset - along[:, None] * direction
+        return np.einsum("ij,ij->i", offset, offset)
+
+    def _near_track(self, keys: np.ndarray) -> np.ndarray:
+        return self._distance2((keys + 0.5) * self.cell) <= self.corridor**2  # cell centres
+
+    def _wait(self, points: np.ndarray, keys: np.ndarray) -> None:
+        """Keep ``points`` (cells ``keys``) unbinned, by tile, in arrival order."""
+        tiles = np.floor_divide(keys, _TILE_CELLS)
+        codes = tiles[:, 0] * _CELL_RADIX + tiles[:, 1]
+        if (codes == codes[0]).all():
+            self._pending.setdefault(int(codes[0]), []).append(points)
+            return
+        order = np.argsort(codes, kind="stable")
+        codes = codes[order]
+        starts = np.flatnonzero(np.concatenate(([True], codes[1:] != codes[:-1])))
+        ends = np.append(starts[1:], len(codes))
+        for code, start, end in zip(codes[starts].tolist(), starts.tolist(), ends.tolist()):
+            self._pending.setdefault(code, []).append(points[order[start:end]])
 
     def add(self, points: np.ndarray) -> None:
         if not len(points):
             return
+        self.count += len(points)
+        if self.corridor is not None and not (self._track is not None and self._track_binned):
+            # No arc yet, or a new one whose waiting points are not binned
+            # yet: these come after them (keeps each cell in arrival order).
+            self._wait(points, np.floor(points[:, :2] / self.cell).astype(np.int64))
+            return
+        self._bin(points)
+
+    def _bin(self, points: np.ndarray) -> None:
         keys = np.floor(points[:, :2] / self.cell).astype(np.int64)
-        unique, inverse = np.unique(keys, axis=0, return_inverse=True)
-        inverse = inverse.ravel()
-        order = np.argsort(inverse, kind="stable")
-        bounds = np.searchsorted(inverse[order], np.arange(len(unique) + 1))
-        for (i, j), start, end in zip(unique, bounds[:-1], bounds[1:]):
-            key = (int(i), int(j))
+        if self.corridor is not None:
+            near = self._near_track(keys)
+            if not near.all():
+                self._wait(points[~near], keys[~near])
+                points, keys = points[near], keys[near]
+            if not len(points):
+                return
+        # One integer per cell; a stable sort keeps each cell's arrival order.
+        codes = keys[:, 0] * _CELL_RADIX + keys[:, 1]
+        order = np.argsort(codes, kind="stable")
+        codes = codes[order]
+        starts = np.flatnonzero(np.concatenate(([True], codes[1:] != codes[:-1])))
+        ends = np.append(starts[1:], len(codes))
+        for key, start, end in zip(codes[starts].tolist(), starts.tolist(), ends.tolist()):
             self._cells.setdefault(key, []).append(points[order[start:end]])
             self._heights.pop(key, None)
-        self.count += len(points)
 
-    def _cell_points(self, key: tuple[int, int]) -> np.ndarray | None:
+    def _cell_points(self, key: int) -> np.ndarray | None:
         chunks = self._cells.get(key)
         if chunks is None:
             return None
@@ -141,7 +253,7 @@ class GroundMap:
             chunks[:] = [np.concatenate(chunks)]
         return chunks[0]
 
-    def _cell_height(self, key: tuple[int, int]) -> float:
+    def _cell_height(self, key: int) -> float:
         if key not in self._heights:
             points = self._cell_points(key)
             self._heights[key] = math.nan if points is None else float(np.median(points[:, 2]))
@@ -150,19 +262,34 @@ class GroundMap:
     def height(self, x: float, y: float) -> float:
         """Median ground height in the cell at (x, y), else the mean over its
         seen neighbours; NaN if none of them has points."""
+        self._bin_pending()
         i, j = math.floor(x / self.cell), math.floor(y / self.cell)
-        own = self._cell_height((i, j))
+        own = self._cell_height(i * _CELL_RADIX + j)
         if math.isfinite(own):
             return own
-        around = [self._cell_height((i + di, j + dj)) for di in (-1, 0, 1) for dj in (-1, 0, 1)]
+        around = [self._cell_height((i + di) * _CELL_RADIX + j + dj)
+                  for di in (-1, 0, 1) for dj in (-1, 0, 1)]
         around = [h for h in around if math.isfinite(h)]
         return float(np.mean(around)) if around else math.nan
+
+    def cell_heights(self) -> np.ndarray:
+        """Centre (x, y) and median height of every binned cell (n x 3); the
+        points still waiting for an arc are left out. For the viewer."""
+        keys = list(self._cells)
+        if not keys:
+            return np.zeros((0, 3))
+        codes = np.array(keys, dtype=np.int64)
+        i = np.floor_divide(codes + _CELL_RADIX // 2, _CELL_RADIX)
+        j = codes - i * _CELL_RADIX
+        heights = [self._cell_height(key) for key in keys]
+        return np.column_stack([(i + 0.5) * self.cell, (j + 0.5) * self.cell, heights])
 
     def predict_landing(self, position, velocity, gravity: float, clearance: float,
                         step: float = 0.02, horizon: float = 15.0) -> tuple[np.ndarray, float] | None:
         """(x, y) and time [s] where the base's ballistic trajectory first
         comes within ``clearance`` of the mapped ground; None if it does not
         within ``horizon`` (that ground not seen)."""
+        self._bin_pending()
         position = np.asarray(position, float)
         velocity = np.asarray(velocity, float)
         for t in np.arange(step, horizon, step):
@@ -176,9 +303,10 @@ class GroundMap:
     def points_near(self, centre, radius: float, max_points: int) -> np.ndarray:
         """Up to ``max_points`` (an even subsample) of the points within
         ``radius`` (horizontally) of ``centre``."""
+        self._bin_pending()
         reach = math.ceil(radius / self.cell)
         i0, j0 = math.floor(centre[0] / self.cell), math.floor(centre[1] / self.cell)
-        chunks = [self._cell_points((i, j)) for i in range(i0 - reach, i0 + reach + 1)
+        chunks = [self._cell_points(i * _CELL_RADIX + j) for i in range(i0 - reach, i0 + reach + 1)
                   for j in range(j0 - reach, j0 + reach + 1)]
         chunks = [c for c in chunks if c is not None]
         if not chunks:
@@ -285,21 +413,18 @@ def _fit_height_plane(cells: np.ndarray, inliers: np.ndarray) -> tuple[np.ndarra
     return coefficients, cells[:, 2] - design @ coefficients
 
 
-class LandingReference:
-    """Kalman filter on the plane tilt vector plus the reference attitude."""
+class LandingPlane:
+    """The landing plane (newest usable fit) and the reference attitude."""
 
     def __init__(self, config: LandingReferenceConfig = LandingReferenceConfig()) -> None:
         self.config = config
         self.reset()
 
-    def reset(self, time: float | None = None) -> None:
-        """Back to "land level" with prior uncertainty (e.g. at take-off)."""
+    def reset(self) -> None:
+        """Back to "land level" (e.g. at take-off)."""
         self._tilt = np.zeros(2)
-        self._variance = self.config.prior_sigma**2
-        self._time = time
         self.last_estimate: PlaneEstimate | None = None
         self.accepted = 0
-        self.rejected = 0  # outliers
         self.ignored = 0  # too noisy (too far away)
         self.near_touchdown = 0  # fits with touchdown near
         self._last_height: tuple[float, float] | None = None  # (time, height)
@@ -319,18 +444,9 @@ class LandingReference:
         tx, ty = self.tilt_vector
         return np.array([tx, ty, math.sqrt(max(0.0, 1.0 - tx * tx - ty * ty))])
 
-    @property
-    def sigma(self) -> float:
-        return math.sqrt(self._variance)
-
     def update(self, estimate: PlaneEstimate) -> bool:
-        """Fuse one plane fit; returns whether it was accepted."""
+        """Take one plane fit; returns whether it became the landing plane."""
         self.last_estimate = estimate
-        if self._time is not None and math.isfinite(estimate.timestamp):
-            dt = max(0.0, estimate.timestamp - self._time)
-            self._variance += self.config.process_sigma**2 * dt
-        if math.isfinite(estimate.timestamp):
-            self._time = estimate.timestamp
         if not estimate.valid:
             return False
         self._update_descent_rate(estimate)
@@ -342,17 +458,7 @@ class LandingReference:
         if noise > self.config.max_fit_sigma:
             self.ignored += 1
             return False
-        measured = np.array(estimate.normal[:2])
-        measurement_variance = estimate.normal_sigma**2
-        innovation = measured - self._tilt
-        if np.linalg.norm(innovation) > self.config.outlier_gate * math.sqrt(
-            self._variance + measurement_variance
-        ):
-            self.rejected += 1
-            return False
-        gain = self._variance / (self._variance + measurement_variance)
-        self._tilt = self._tilt + gain * innovation
-        self._variance = max(self._variance * (1.0 - gain), self.config.min_reference_sigma**2)
+        self._tilt = np.array(estimate.normal[:2], dtype=float)
         self.accepted += 1
         return True
 

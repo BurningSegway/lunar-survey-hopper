@@ -12,7 +12,7 @@ from jumper_sim.lidar import LIVOX_MID360
 MODEL_PATH = Path(__file__).resolve().parents[1] / "build" / "Jumping_Robot.xml"
 
 
-@unittest.skipUnless(MODEL_PATH.is_file(), "needs the robot model")
+@unittest.skipUnless((MODEL_PATH.parent / "terrain.xml").is_file(), "needs the terrain (build/convert_terrain.py)")
 @unittest.skipUnless(gpu_available(), "needs an NVIDIA GPU (Warp)")
 class WarpRayCasterTests(unittest.TestCase):
     def setUp(self) -> None:
