@@ -888,7 +888,7 @@ wall clock and stutters when lidar batches run late on a CPU). Each frame
   and from the moment the robot decides to turn to the landing plane until
   the touchdown, "Turning to the landing plane: N deg, T s to impact".
   `--no-hud` leaves out the panel and notes. The panel also shows the
-  spring draw-back.
+  spring compression (the draw-back, "Spring: compressed 257 of 257 mm").
 
 The robot jumps at 2 s (`--jump-at`, so the legs have leaned towards the
 target first) and the video ends 1.5 s after it is back in GROUND
@@ -910,7 +910,8 @@ hop goes back; towards (0, 27) or (27, 0) the second hop lands within 0.7 m.
 
 `--compare-draw-back` films the same hop twice, side by side (each panel half
 the width, its own panel and a title): the full and the smallest spring
-draw-back. A fixed camera looks at the jump from the side (27 m away, 5 deg
+draw-back, titled "Full spring compression: 257 mm" and "Smallest spring
+compression: 130 mm". A fixed camera looks at the jump from the side (27 m away, 5 deg
 down, at the middle of the way to the target, 9.5 m up) and a trail shows
 each base's path; no belly camera, no slow motion.
 

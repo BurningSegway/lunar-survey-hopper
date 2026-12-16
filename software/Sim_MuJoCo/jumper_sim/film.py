@@ -199,7 +199,7 @@ def hud_lines(simulation: JumperSimulation, rate: float = 1.0) -> list[tuple[str
         left = sim.time_to_impact()
         if left is not None and left > 0.0:
             rows.append(("Impact in", f"{left:.2f} s"))
-    rows.append(("Spring", f"drawn back {sim.draw_back * 1000:.0f} of "
+    rows.append(("Spring", f"compressed {sim.draw_back * 1000:.0f} of "
                            f"{sim.full_draw_back * 1000:.0f} mm"))
     w = sim.read_wheel_speeds()
     rows.append(("Wheels", "  ".join(f"{a} {v / (2.0 * math.pi):+5.1f}"
@@ -567,7 +567,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lookat = (start[0] + reach * math.cos(heading), start[1] + reach * math.sin(heading),
                           start[2] + SIDE_LOOKAT_HEIGHT)
                 azimuth = args.azimuth if args.azimuth is not None else math.degrees(heading) + 90.0
-                for sim, title in ((full, "Full draw-back"), (smallest, "Smallest draw-back")):
+                for sim, title in ((full, "Full spring compression"),
+                                   (smallest, "Smallest spring compression")):
                     films.append(Film(sim, width // 2, height, belly_camera=False,
                                       hud=not args.no_hud, azimuth=azimuth,
                                       elevation=SIDE_ELEVATION, distance=SIDE_DISTANCE,

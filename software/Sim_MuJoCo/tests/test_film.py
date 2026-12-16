@@ -195,7 +195,7 @@ class FilmHopTests(unittest.TestCase):
         self.assertEqual(rows["Attitude control"], "off (on the ground)")
         self.assertNotIn("Reference", rows)
         self.assertTrue(rows["Wheels"].endswith("rev/s"))
-        self.assertEqual(rows["Spring"], "drawn back 257 of 257 mm")
+        self.assertEqual(rows["Spring"], "compressed 257 of 257 mm")
         # The target (10, 5) from the spawn near the origin.
         self.assertRegex(film.target_note(self.simulation),
                          r"^Target is 11\.\d m away, leaning -?\d+\.\d deg towards it")
