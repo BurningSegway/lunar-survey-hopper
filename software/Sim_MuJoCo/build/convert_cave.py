@@ -48,6 +48,15 @@ VALENTINE = (
     BUILD_DIR / "Testing" / "Temporary" / "valentine-cave"
     / "Valentine_TUBE_UTM_10cm.copc.laz"
 )
+# Collision faces of the whole cave (the map keeps ~69 % of it). Each is a geom
+# that MuJoCo moves every step, so under the map, where the robot hops, the
+# shell is coarser.
+SHELL_FACES = 8000
+TERRAIN_SHELL_FACES = 1000
+# The skylight is magnified MAGNIFY x within MAGNIFY_RADIUS m while the shell is
+# decimated (see magnify); without it the shaft closed below ~900 map faces.
+MAGNIFY = 5.0
+MAGNIFY_RADIUS = 3.0
 SIX_CONNECTED = ndimage.generate_binary_structure(3, 1)
 
 
@@ -167,6 +176,28 @@ def check_closed_below(mesh: trimesh.Trimesh, below_z: float) -> None:
         )
 
 
+def check_skylight_open(
+    mesh: trimesh.Trimesh, centre: np.ndarray, radius: float, roof_z: float
+) -> None:
+    """No face above ``roof_z`` (the cave's highest roof) may cover the disc of
+    ``radius`` round ``centre`` (x, y): decimating too far closes the shaft."""
+    triangles = mesh.triangles[mesh.triangles[:, :, 2].max(axis=1) > roof_z][:, :, :2]
+    steps = np.linspace(-radius, radius, 21)
+    x, y = np.meshgrid(steps, steps)
+    inside = np.hypot(x, y) <= radius
+    points = np.column_stack([x[inside], y[inside]]) + centre
+    edges = np.roll(triangles, -1, axis=1) - triangles
+    to_point = points[:, None, None] - triangles  # (points, triangles, 3, 2)
+    side = edges[..., 0] * to_point[..., 1] - edges[..., 1] * to_point[..., 0]
+    area = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
+    covered = ((side > 0).all(axis=2) | (side < 0).all(axis=2)) & (np.abs(area) > 1e-9)
+    if covered.any():
+        raise RuntimeError(
+            f"The skylight is blocked over {covered.any(axis=1).mean():.0%} of its "
+            f"middle ({len(mesh.faces)} faces): use more --shell-faces"
+        )
+
+
 def cut_at_surface(mesh: trimesh.Trimesh, surface_z: float) -> trimesh.Trimesh:
     """Remove the shaft's lid: keep the surface below ``surface_z``."""
     # Leaves the cut open (slice_plane would cap it, and needs shapely).
@@ -188,6 +219,32 @@ def simplify(mesh: trimesh.Trimesh, faces: int) -> trimesh.Trimesh:
     return trimesh.Trimesh(
         np.asarray(o3d_mesh.vertices), np.asarray(o3d_mesh.triangles), process=True
     )
+
+
+def magnify(points: np.ndarray, centre: np.ndarray, radius: float, factor: float) -> np.ndarray:
+    """Scale space by ``factor`` within ``radius`` of ``centre`` and shift the
+    rest outwards. Decimating in this space spends faces on the small shaft."""
+    offset = points - centre
+    distance = np.linalg.norm(offset, axis=1)
+    moved = np.where(distance < radius, factor * distance, distance + (factor - 1.0) * radius)
+    return centre + offset * (moved / np.maximum(distance, 1e-12))[:, None]
+
+
+def demagnify(points: np.ndarray, centre: np.ndarray, radius: float, factor: float) -> np.ndarray:
+    """The inverse of :func:`magnify`."""
+    offset = points - centre
+    distance = np.linalg.norm(offset, axis=1)
+    moved = np.where(
+        distance < factor * radius, distance / factor, distance - (factor - 1.0) * radius)
+    return centre + offset * (moved / np.maximum(distance, 1e-12))[:, None]
+
+
+def simplify_round(mesh: trimesh.Trimesh, faces: int, centre: np.ndarray) -> trimesh.Trimesh:
+    """:func:`simplify` that keeps the detail round ``centre`` (the skylight)."""
+    zoom = (centre, MAGNIFY_RADIUS, MAGNIFY)
+    coarse = simplify(
+        trimesh.Trimesh(magnify(mesh.vertices, *zoom), mesh.faces, process=False), faces)
+    return trimesh.Trimesh(demagnify(coarse.vertices, *zoom), coarse.faces, process=True)
 
 
 def shell_prisms(mesh: trimesh.Trimesh, thickness: float) -> np.ndarray:
@@ -451,16 +508,13 @@ def write_terrain_xml(
     path: Path, pieces: dict, terrain: Terrain, window: np.ndarray, shell: np.ndarray,
     note: str,
 ) -> None:
-    """The MJCF include Jumping_Robot.xml takes the terrain from: the cave's
-    visual mesh, heightfield pieces, window prisms and cave shell (class
-    ``terrain``, defined in Jumping_Robot.xml: drawn in the terrain colour,
-    group 2, so key 2 hides the ground; the shell is group 3)."""
+    """The MJCF include Jumping_Robot.xml takes the terrain from:
+    heightfield pieces, window prisms and cave shell, all of class ``terrain``
+    (defined in Jumping_Robot.xml) and drawn as simulated: no separate visual
+    mesh. The ground is group 2 and the shell group 1, so in the viewer key 2
+    hides the ground and key 1 the cave."""
     bottom = float(terrain.heights.min()) - 0.1  # the whole heightfield's base
-    assets = ['    <mesh name="cave_mesh" file="cave_map.obj"/>']
-    geoms = [
-        '    <geom name="cave_visual" type="mesh" mesh="cave_mesh" contype="0" '
-        'conaffinity="0" rgba="0.42 0.36 0.32 1"/>',
-    ]
+    assets, geoms = [], []
     for suffix, (heights, x0, y0) in pieces.items():
         rows, cols = heights.shape
         low, high = float(heights.min()), float(heights.max())
@@ -476,7 +530,7 @@ def write_terrain_xml(
         )
     for name, prisms, extra in (
         ("terrain_collision_window", window, ""),
-        ("cave_shell", shell, ' group="3"'),
+        ("cave_shell", shell, ' group="1" rgba="0.42 0.36 0.32 1"'),
     ):
         for k, prism in enumerate(prisms):
             assets.append(f'    <mesh name="{name}_{k}" vertex="{_vertex_attribute(prism)}"/>')
@@ -501,8 +555,7 @@ def place_under_terrain(
     roof_z: float = -1.0,
     margin: float = 3.0,
     voxel: float = 0.25,
-    visual_faces: int = 60000,
-    shell_faces: int = 8000,
+    shell_faces: int = TERRAIN_SHELL_FACES,
     shell_thickness: float = 0.3,
     ground_thickness: float = 1.0,
     smoothing: float = 1.25,
@@ -541,10 +594,9 @@ def place_under_terrain(
     labels, _ = ndimage.label(air & on_map[:, :, None])
     column = labels[centre[0], centre[1]]
     kept = labels == column[column > 0][-1]  # the pocket under the shaft
-    # The same resolution as the whole cave: fewer faces (each shell face is
-    # a geom, and MuJoCo moves every geom each step).
+    # The face counts are for the whole cave: the same resolution, cropped.
     share = kept.sum() / air.sum()
-    visual_faces, shell_faces = round(share * visual_faces), round(share * shell_faces)
+    shell_faces = round(share * shell_faces)
     air = kept
     print(f"Cropped cave air: {air.sum() * voxel**3:.0f} m^3 ({share:.0%} of the cave)")
 
@@ -566,18 +618,19 @@ def place_under_terrain(
     surface = air_surface(air, voxel, smoothing)
     cut = shaft_top - lift - origin[2]
     surface = largest_part(cut_at_surface(surface, cut))
-    visual = largest_part(simplify(surface, visual_faces))
-    shell = largest_part(simplify(surface, shell_faces))
-    for mesh in (visual, shell):
-        check_closed_below(mesh, cut - voxel)
-        into_air = face_the_air(mesh, air, voxel, np.zeros(3))
-        if into_air < 0.7:
-            raise RuntimeError(f"Only {into_air:.0%} of the faces point into the air")
-        utm = mesh.vertices + origin
-        mesh.vertices = np.column_stack([to_world_xy(utm[:, :2]), utm[:, 2] + lift])
+    shaft = np.array([*(voxel * (np.array(centre) + 0.5)), voxel * (top_layer + 1)])
+    shell = largest_part(simplify_round(surface, shell_faces, shaft))
+    check_closed_below(shell, cut - voxel)
+    check_skylight_open(shell, shaft[:2], 0.75 * radius, shaft[2])
+    into_air = face_the_air(shell, air, voxel, np.zeros(3))
+    if into_air < 0.7:
+        raise RuntimeError(f"Only {into_air:.0%} of the faces point into the air")
+    utm = shell.vertices + origin
+    shell.vertices = np.column_stack([to_world_xy(utm[:, :2]), utm[:, 2] + lift])
 
-    # Window round the skylight: the shaft plus a metre each side.
-    reach = radius + voxel + 1.0
+    # Window round the skylight: the shaft plus a cell each side, for the
+    # decimated shaft's corners (each cell is two geoms).
+    reach = radius + voxel + max(terrain.dx, terrain.dy)
     c0, c1 = terrain.cell_range(place[0] - reach, place[0] + reach, 0)
     r0, r1 = terrain.cell_range(place[1] - reach, place[1] + reach, 1)
     window = (r0, r1, c0, c1)
@@ -586,7 +639,6 @@ def place_under_terrain(
         write_heightfield_bin(build_dir / _heightfield_file(suffix), heights)
     ground = window_prisms(terrain, window, place, radius, ground_thickness)
 
-    visual.export(build_dir / "cave_map.obj")
     note = (
         f"Skylight at x {place[0]:g}, y {place[1]:g} (radius {radius:g} m), cave "
         f"turned {yaw:g} deg; rerun build/convert_terrain.py for the plain terrain."
@@ -595,7 +647,7 @@ def place_under_terrain(
                       shell_prisms(shell, shell_thickness), note)
     print(
         f"Skylight at ({place[0]:g}, {place[1]:g}) on ground {float(terrain.near(place, 0.2).mean()):.2f} m, "
-        f"cave floor down to {visual.bounds[0][2]:.1f} m, roof at {roof_z:g} m; "
+        f"cave floor down to {shell.bounds[0][2]:.1f} m, roof at {roof_z:g} m; "
         f"{len(ground)} window prisms, {len(shell.faces)} shell prisms "
         f"({into_air:.0%} facing the air); wrote terrain.xml to {build_dir}"
     )
@@ -617,8 +669,16 @@ def main() -> None:
         "--cover", type=float, default=3.0,
         help="rock between the cave's highest point and the surface, m",
     )
-    parser.add_argument("--visual-faces", type=int, default=60000)
-    parser.add_argument("--shell-faces", type=int, default=8000)
+    parser.add_argument(
+        "--visual-faces", type=int, default=60000,
+        help="faces of the standalone cave.obj (with --terrain the collision "
+        "shell itself is drawn)",
+    )
+    parser.add_argument(
+        "--shell-faces", type=int,
+        help="collision faces of the whole cave, each a geom MuJoCo moves every "
+        f"step (default: {SHELL_FACES}; {TERRAIN_SHELL_FACES} with --terrain)",
+    )
     parser.add_argument(
         "--smoothing", type=float, default=1.25,
         help="Gaussian smoothing of the air grid, voxels (1.0 left pinches "
@@ -643,6 +703,8 @@ def main() -> None:
         "base is at about -0.39 m), m",
     )
     args = parser.parse_args()
+    if args.shell_faces is None:
+        args.shell_faces = TERRAIN_SHELL_FACES if args.terrain else SHELL_FACES
     if args.terrain:
         place_under_terrain(
             args.input.expanduser().resolve(),
@@ -652,7 +714,6 @@ def main() -> None:
             args.radius,
             args.roof_z,
             voxel=args.voxel,
-            visual_faces=args.visual_faces,
             shell_faces=args.shell_faces,
             smoothing=args.smoothing,
         )
