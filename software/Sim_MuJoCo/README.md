@@ -138,6 +138,11 @@ Options:
   (0.05 m/s and 0.05 rad/s by default) for one second, wheel speed references
   ramp toward zero while existing attitude references are retained. Motion
   resumes normal stabilization.
+- `Up` / `Down`: more or less spring draw-back for the next jump, in steps of
+  5 % from 100 % (257 mm, the default) to the smallest, 50 % (130 mm); see
+  "Spring draw-back". The winch takes ~0.26 s per step: the label above the
+  robot shows `spring ... %` while it is below 100 %, with `(winding)` until it
+  is there. `R` keeps the setting
 - `X`: disable reaction-wheel motor torque; press `C` to re-enable stabilization
 - `C`: re-enable stabilization after disabling it with `X`
 - `R`: reset the simulation, restore Moon gravity and point the camera back at
@@ -958,8 +963,9 @@ Take-off spin is mostly below 2 rad/s (5.9 rad/s at one Earth spot).
 
 ### Spring draw-back
 
-For smaller hops the wind-up can draw the springs back less (`--draw-back
-MM`, `JumperSimulation(draw_back=...)` in metres, `set_draw_back`). A stand-in
+For smaller hops the wind-up can draw the springs back less (`Up`/`Down` in
+the viewer, `--draw-back MM` from the start, `JumperSimulation(draw_back=...)`
+in metres, `set_draw_back`). A stand-in
 until the mechanism is modelled in more detail: a latch stop on the foot's
 slide joint (its lower range, stroke - draw-back) holds the wound foot, and
 the wind-up presses the foot against it as at full stroke (the full stroke

@@ -100,7 +100,7 @@ viewer draws what is simulated), in geom group 2 (drawn by default) with firm co
 (`solref 0.005 1.5`, `solimp 0.9 0.95 0.01 0.5 2`, friction 0.7; the old
 sand-like `solref 0.03 2` let legs sink 8-17 cm on landing and get stuck); the jumping
 foot is a firm sphere (`priority 2`, `solref 0.002 1`) overriding the sand;
-jump: four springs (6680 N/m together), wound to full compression (by default; `--draw-back` down to 130 mm) (257 mm,
+jump: four springs (6680 N/m together), wound to full compression (by default; `--draw-back` or Up/Down in the viewer, down to 130 mm) (257 mm,
 221 J) at q = 0 with the foot at the bottom of the cube (user's choice:
 spring length/placement not modelled for now), released to free length, wound
 back after 0.4 s; damping 2, stiff stroke limits, a third of the spring mass

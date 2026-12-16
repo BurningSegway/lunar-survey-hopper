@@ -65,6 +65,7 @@ JUMP_WINDUP_FORCE = -1.25 * JUMP_SPRING_COUNT * JUMP_SPRING.max_force
 # level with them (`min_draw_back`). A new draw-back moves the stop at
 # WINCH_SPEED (made up), so a wound foot is not kicked out.
 WINCH_SPEED = 0.05  # m/s of foot travel
+DRAW_BACK_STEP = 0.05  # share of the full draw-back per press of Up/Down
 # Simulator contact (phases, lidar, the tracker's restarts; attitude control
 # is gated on the IMU estimate instead): the robot counts as airborne again
 # only after this long without terrain contact, so rocking on the legs or a
@@ -477,6 +478,10 @@ class JumperSimulation:
             self._stationary_duration = 0.0
             self.controller.reset()
             return "[CONTROLLER] Disabled; reaction-wheel motor torques are zero."
+        elif key in ("up", "down"):
+            self._step_draw_back(1 if key == "up" else -1)
+            return (f"[SPRING] Draw-back {self.draw_back / self.full_draw_back:.0%} "
+                    f"({self.draw_back * 1000:.0f} mm) for the next jump.")
         elif key == "r":
             self.reset()
             return "[RESET] Simulation reset to initial state."
@@ -492,6 +497,19 @@ class JumperSimulation:
                 f"{self.min_draw_back * 1000:.0f}-{self.full_draw_back * 1000:.0f} mm"
             )
         self.draw_back = min(max(draw_back, self.min_draw_back), self.full_draw_back)
+
+    def _step_draw_back(self, direction: int) -> None:
+        """To the next multiple of DRAW_BACK_STEP up (1) or down (-1), within
+        the smallest (which is between two multiples) and the full draw-back."""
+        steps = self.draw_back / self.full_draw_back / DRAW_BACK_STEP
+        steps = math.floor(steps + 1e-6) + 1 if direction > 0 else math.ceil(steps - 1e-6) - 1
+        wanted = steps * DRAW_BACK_STEP * self.full_draw_back
+        self.set_draw_back(min(max(wanted, self.min_draw_back), self.full_draw_back))
+
+    @property
+    def winding(self) -> bool:
+        """Whether the latch stop is still on its way to the draw-back."""
+        return self._stop != self.full_draw_back - self.draw_back
 
     def _wind_to_stop(self) -> None:
         """Start wound at the draw-back: the stop there and the foot on it."""

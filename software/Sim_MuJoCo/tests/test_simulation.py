@@ -233,6 +233,37 @@ class SimulationTests(unittest.TestCase):
                                JUMP_SPRING.stroke - min_draw_back(self.model))
         self.assertAlmostEqual(float(self.data.qpos[foot]), float(self.model.jnt_range[joint][0]))
 
+    def test_up_and_down_step_the_draw_back_between_full_and_smallest(self) -> None:
+        simulation, full = self.simulation, JUMP_SPRING.stroke
+        self.assertEqual(simulation.draw_back, full)  # the default: 100 %
+        self.assertIn("100%", simulation.handle_key("up"))
+        self.assertEqual(simulation.draw_back, full)
+        self.assertIn("95%", simulation.handle_key("down"))
+        self.assertAlmostEqual(simulation.draw_back, 0.95 * full)
+        for _ in range(20):
+            simulation.handle_key("down")
+        self.assertAlmostEqual(simulation.draw_back, min_draw_back(self.model))
+        self.assertIn("55%", simulation.handle_key("up"))  # back onto the 5 % steps
+        simulation.reset()
+        self.assertAlmostEqual(simulation.draw_back, 0.55 * full)  # kept over a reset
+        for _ in range(20):
+            simulation.handle_key("up")
+        self.assertEqual(simulation.draw_back, full)
+
+    def test_label_shows_the_draw_back_only_when_not_full(self) -> None:
+        simulation = JumperSimulation(self.model, self.data, "lqr", landing_reference=False)
+        scene = mujoco.MjvScene(self.model, maxgeom=4)
+        self.assertEqual(draw_height_label(scene, simulation, spring=True), 0)
+        simulation.handle_key("down")
+        self.assertEqual(draw_height_label(scene, simulation, spring=True), 1)
+        self.assertEqual(scene.geoms[0].label, "spring 95% (winding)")
+        while simulation.winding and self.data.time < 1.0:
+            simulation.step()
+        self.assertAlmostEqual(self.data.time, 0.05 * JUMP_SPRING.stroke / WINCH_SPEED, delta=0.01)
+        scene.ngeom = 0
+        draw_height_label(scene, simulation, spring=True)
+        self.assertTrue(scene.geoms[0].label.endswith("spring 95%"))
+
     def test_takeoff_holds_the_attitude_from_before_the_jump(self) -> None:
         # Leaning towards the target, then jumping: the push turns the body,
         # but the flight starts from (and TAKEOFF holds) the attitude at the

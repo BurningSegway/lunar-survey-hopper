@@ -55,6 +55,8 @@ KEY_NAMES = {
     glfw.KEY_C: "c",
     glfw.KEY_X: "x",
     glfw.KEY_R: "r",
+    glfw.KEY_UP: "up",
+    glfw.KEY_DOWN: "down",
 }
 
 
@@ -232,6 +234,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "[C] Re-enable stabilization | "
         "[X] Disable/zero motor torque | [R] Reset"
     )
+    print(f"[UP]/[DOWN] Spring draw-back for the next jump, now "
+          f"{simulation.draw_back / simulation.full_draw_back:.0%}")
     print("[TELEMETRY] Streaming PlotJuggler data to 127.0.0.1:9870")
     if simulation.contact_gating:
         print(f"[CONTACT] {args.controller.upper()} is gated: attitude control in flight, wheel bleed-off in contact")
@@ -473,7 +477,7 @@ def run_viewer(model, data, simulation, key_queue, on_key, last_state, state_spe
                         draw_landing_plane(overlay_scene, simulation)
                         draw_flight_target(overlay_scene, simulation)
                         draw_target_scan(overlay_scene, simulation)
-                        draw_height_label(overlay_scene, simulation)
+                        draw_height_label(overlay_scene, simulation, spring=True)
                         if show_landing_map:
                             draw_landing_map(overlay_scene, simulation)
                     follower.update(viewer, data)

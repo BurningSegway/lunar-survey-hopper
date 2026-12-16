@@ -151,10 +151,16 @@ def draw_target_scan(scene: mujoco.MjvScene, simulation: JumperSimulation) -> in
     return scene.ngeom - start
 
 
-def draw_height_label(scene: mujoco.MjvScene, simulation: JumperSimulation) -> int:
-    """Append a label with the height above the last ground contact."""
+def draw_height_label(scene: mujoco.MjvScene, simulation: JumperSimulation,
+                      spring: bool = False) -> int:
+    """Append a label with the height above the last ground contact and, with
+    ``spring``, the spring draw-back while it is not full (or still winding)."""
     height = simulation.height_above_last_ground
-    if height is None:
+    parts = [] if height is None else [f"h = {height:.2f} m"]
+    if spring and (simulation.draw_back < simulation.full_draw_back or simulation.winding):
+        share = simulation.draw_back / simulation.full_draw_back
+        parts.append(f"spring {share:.0%}" + (" (winding)" if simulation.winding else ""))
+    if not parts:
         return 0
     geom = _add_geom(scene)
     if geom is None:
@@ -163,7 +169,7 @@ def draw_height_label(scene: mujoco.MjvScene, simulation: JumperSimulation) -> i
     position = simulation.data.xpos[body] + (0.0, 0.0, HEIGHT_LABEL_OFFSET)
     mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_LABEL, np.zeros(3), position,
                         np.eye(3).ravel(), HEIGHT_LABEL_RGBA)
-    geom.label = f"h = {height:.2f} m"
+    geom.label = ", ".join(parts)
     return 1
 
 
