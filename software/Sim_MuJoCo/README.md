@@ -1007,7 +1007,7 @@ curl -L -o build/Testing/Temporary/valentine-cave/Valentine_TUBE_UTM_10cm.copc.l
 
 ### Under the moon terrain
 
-`--terrain` rewrites `build/terrain.xml` (and writes `cave_map.obj` and
+`--terrain` rewrites `build/terrain.xml` (and writes
 `terrain_height_{south,north,west,east}.bin`); rerun
 `build/convert_terrain.py` to go back to the plain terrain.
 
@@ -1031,14 +1031,21 @@ curl -L -o build/Testing/Temporary/valentine-cave/Valentine_TUBE_UTM_10cm.copc.l
   GPU caster agrees with it. From above ground, rays reach the cave only
   through the window, which keeps the CPU caster at its old cost on the
   surface (~50 us/ray; ~300 us/ray in the shaft).
-- Cost: each shell triangle is a geom, and MuJoCo moves every geom each step;
-  the cropped cave keeps the whole cave's resolution (5500 shell prisms, 1100
-  window prisms). A MuJoCo step takes ~140 us instead of ~30 us; a 6 s hop
-  with the CPU lidar runs 17 % slower than on the plain terrain.
-- Drawing: the heightfield pieces and the window prisms are drawn as
-  simulated, in the terrain colour (no separate visual mesh), and the cave
-  by its own mesh. In the viewer, key 2 hides the ground so you can see the
-  cave from above.
+- Cost: each shell triangle is a geom, and MuJoCo moves every geom each step.
+  The shell is therefore coarser here than in the standalone scene:
+  `--shell-faces` 1000 for the whole cave instead of 8000 (689 shell prisms on
+  the map, ~5 m^2 each, plus 516 window prisms). A MuJoCo step takes ~68 us,
+  against ~210 us at 8000 and ~35 us on the plain terrain, and the app runs
+  about as on the plain terrain. The shell lies a median 0.11 m (95th
+  percentile 0.34 m, at most 1.0 m) off the detailed cave surface from the scan.
+- Keeping the skylight: plain decimation closed the 2 m shaft below ~900 faces
+  on the map. The shell is decimated with the space within 3 m of the skylight
+  magnified 5x (`MAGNIFY`), which spends faces there. The converter refuses a
+  shaft that is blocked.
+- Drawing: all of it is drawn as simulated, the ground in the terrain colour
+  and the cave's shell in brown (no separate visual meshes), so the robot
+  rests on what you see. In the viewer, key 2 hides the ground so you can see
+  the cave from above, and key 1 hides the cave.
 
 ### Standalone scene
 

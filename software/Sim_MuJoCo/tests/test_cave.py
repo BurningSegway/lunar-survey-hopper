@@ -7,6 +7,7 @@ import unittest
 import mujoco
 import numpy as np
 from scipy.spatial import ConvexHull
+import trimesh
 
 BUILD_DIR = Path(__file__).resolve().parents[1] / "build"
 SCENE_PATH = BUILD_DIR / "Cave_Scene.xml"
@@ -35,6 +36,27 @@ class GroundWedgeTests(unittest.TestCase):
             area += ConvexHull(top).volume
         hole = 0.5 * count * radius**2 * math.sin(2 * math.pi / count)
         self.assertAlmostEqual(area, np.prod(upper - lower) - hole, places=6)
+
+
+class SkylightCheckTests(unittest.TestCase):
+    def test_a_blocked_shaft_is_refused(self) -> None:
+        convert_cave = load_convert_cave()
+        shaft = trimesh.creation.cylinder(radius=2.0, height=4.0, sections=32)
+        centre = np.zeros(2)
+        with self.assertRaisesRegex(RuntimeError, "blocked"):  # its lid is still on
+            convert_cave.check_skylight_open(shaft, centre, 1.5, 0.0)
+        walls = np.abs(shaft.face_normals[:, 2]) < 0.5
+        open_shaft = trimesh.Trimesh(shaft.vertices, shaft.faces[walls], process=False)
+        convert_cave.check_skylight_open(open_shaft, centre, 1.5, 0.0)
+
+    def test_demagnify_undoes_magnify(self) -> None:
+        convert_cave = load_convert_cave()
+        centre = np.array([1.0, -2.0, 0.5])
+        points = np.vstack([centre, np.random.default_rng(0).normal(centre, 4.0, (500, 3))])
+        zoomed = convert_cave.magnify(points, centre, 3.0, 5.0)
+        np.testing.assert_allclose(convert_cave.demagnify(zoomed, centre, 3.0, 5.0), points, atol=1e-9)
+        near = np.linalg.norm(points - centre, axis=1) < 3.0
+        np.testing.assert_allclose(zoomed[near] - centre, 5.0 * (points[near] - centre))
 
 
 @unittest.skipUnless(
@@ -146,7 +168,8 @@ class CaveUnderTerrainTests(unittest.TestCase):
         simulation.lidar.scan = lambda *args: scanned.append(scan(*args)) or scanned[-1]
         base = self.model.body("base_link").id
         lowest = math.inf
-        while data.time < 6.0:
+        # Lands ~3.7 s after the drop, bounces, rests on the shell by ~6.5 s.
+        while data.time < 8.0:
             simulation.step()
             lowest = min(lowest, float(data.xpos[base, 2]))
         self.assertLess(data.xpos[base, 2], -3.0)  # in the cave, below its roof
@@ -175,10 +198,10 @@ class CaveUnderTerrainTests(unittest.TestCase):
         self.assertFalse(np.isnan(distances).any())
         floor = origin[2] + distances * directions[:, 2]
         self.assertLess(np.median(floor), -5.0)  # well below the ground
-        # Same as MuJoCo's rays (group 2: terrain and window, 3: shell).
+        # Same as MuJoCo's rays (group 2: terrain and window, 1: shell).
         data = mujoco.MjData(self.model)
         mujoco.mj_forward(self.model, data)
-        groups = np.array([0, 0, 1, 1, 0, 0], np.uint8)
+        groups = np.array([0, 1, 1, 0, 0, 0], np.uint8)
         base = self.model.body("base_link").id
         reference = np.array([
             mujoco.mj_ray(self.model, data, origin, d, groups, 1, base, np.zeros(1, np.int32))
@@ -221,6 +244,18 @@ class CaveUnderTerrainTests(unittest.TestCase):
         position = model.geom("target_object").pos
         self.assertTrue(np.isfinite(position).all())
         self.assertLess(position[2], -50.0)
+
+    def test_cave_is_drawn_as_simulated(self) -> None:
+        # No separate visual mesh: the viewer shows the collision shell, in a
+        # group drawn by default, apart from the ground's (key 2 hides that).
+        names = [self.model.geom(geom).name for geom in range(self.model.ngeom)]
+        self.assertNotIn("cave_visual", names)
+        shell = [geom for geom, name in enumerate(names) if name.startswith("cave_shell_")]
+        self.assertEqual(set(self.model.geom_group[shell]), {1})
+        self.assertEqual(mujoco.MjvOption().geomgroup[1], 1)
+        self.assertNotEqual(self.model.geom("terrain_collision").group[0], 1)
+        self.assertTrue((self.model.geom_contype[shell] > 0).all())
+        self.assertTrue((self.model.geom_rgba[shell, 3] == 1.0).all())
 
     def test_cave_is_below_the_heightfield_except_its_shaft(self) -> None:
         # The heightfield is solid from its base up: the cave must not reach

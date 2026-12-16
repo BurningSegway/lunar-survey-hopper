@@ -118,12 +118,19 @@ skylight. `--terrain` puts it under the map (user chose cropping to fit:
 skylight (0, 15), yaw -15 deg, roof at z -1 m below the heightfield's base
 -0.39, since a heightfield is solid from its base up) and rewrites
 terrain.xml: heightfield split into 4 pieces round a window of cell prisms
-with the hole, cave shell of 5500 convex prisms (MuJoCo collides with a
+with the hole, cave shell of 689 convex prisms (MuJoCo collides with a
 mesh's convex hull; 3.2.3's wheel has no sdflib), all ground geoms named
 `terrain_collision*` / `cave_shell_*` (`terrain_geom_ids`). Ray caster
 stitches the pieces, window cells are a pit bounded at the base, prisms in
-`static_objects` (cave only via the window from above). ~6.6k static geoms:
-MuJoCo step 140 us vs 30 (every geom is moved each step). Standalone whole cave: `build/Cave_Scene.xml`.
+`static_objects` (cave only via the window from above). ~1.2k static geoms:
+MuJoCo step 68 us vs 35 plain (every geom is moved each step). The user asked
+twice for a coarser cave for speed, then for no separate drawn mesh, like the
+ground (2026-12-15): `TERRAIN_SHELL_FACES` 1000 (was 8000), and the shell
+itself is drawn (group 1, the ground is group 2). The skylight must stay
+open: shell decimated with the shaft magnified (`simplify_round`), checked by
+`check_skylight_open`. The app now runs as on the plain map; the 40-70 ms
+hitches left are on both: `GroundMap._bin` in the first `predict_landing`
+after the apex, and `PointCloudRecorder.save` at touchdown. Standalone whole cave: `build/Cave_Scene.xml`.
 The cave ceiling is 2-4 m; Moon hops reach ~9 m.
 
 ## Gotchas learned the hard way
