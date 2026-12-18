@@ -7,6 +7,8 @@ from typing import Protocol
 import mujoco
 import numpy as np
 
+from .cube_model import SENSOR_CUBE, SensorCube, linearize
+
 
 @dataclass(frozen=True)
 class PidGains:
@@ -24,10 +26,9 @@ class ReactionWheelTuning:
     stationary_linear_speed: float = 0.05
     stationary_angular_speed: float = 0.05
     stationary_duration: float = 1.0
-    robot_mass: float = 5.0
-    robot_inertia: float = 0.075
-    wheel_mass: float = 0.2
-    wheel_inertia: float = 0.0036
+    # J_c (wheels locked) on its smallest axis, for the motor torque limits.
+    robot_inertia: float = min(SENSOR_CUBE.body_inertia)
+    wheel_inertia: float = SENSOR_CUBE.wheel_inertia
     # Viscous bearing friction of each wheel [N*m*s/rad]. Matches the wheel
     # joints' damping in build/Jumping_Robot.xml; on hardware, identify it from
     # a spin-down test. Set to 0.0 to disable friction compensation.
@@ -39,54 +40,49 @@ class ReactionWheelTuning:
 
 @dataclass(frozen=True)
 class LqrLimits:
-    """Physical tuning knobs for the LQR (Bryson's rule).
+    """Q and R of the report's LQI by Bryson's rule (angular_reference_integral.mlx).
 
-    Each weight is 1/(largest acceptable value)^2, so the tuning reads as:
-    "use full torque when the error reaches ``max_angle_error``", "a body rate
-    of ``max_rate`` is as bad as that angle error", and "remove a steady error
-    over roughly ``integral_time`` seconds". ``max_torque`` defaults to the
-    wheel motor limit from :class:`ReactionWheelTuning`.
+    Each weight is 1/(largest acceptable value)^2 of its state or input: the
+    attitude error ``max_angle_error`` (weighed as the error quaternion's
+    vector part, angle/2), the body rate ``max_rate``, the integrated
+    quaternion error ``max_integral_error`` [rad*s] (None: no integral state,
+    the plain 6-state LQR) and the wheel acceleration
+    ``max_wheel_acceleration``. The script's input is the wheel acceleration;
+    ours is the motor torque tau_i = J_eff,i Omega_dot_i (J_eff,i =
+    J_w,i (J_c,i - J_w,i) / J_c,i), so R is weighed on that torque, which
+    gives the script's closed loop exactly. ``max_torque`` overrides that
+    torque bound on all three axes.
+
+    Anti-windup (not in the script): an axis only integrates while its
+    attitude error is below ``integral_zone`` [rad] (integral separation), and
+    its integral is clamped so K_I x_I never exceeds ``integral_torque_limit``
+    [N*m]. None disables either.
     """
 
-    max_angle_error: float = math.radians(9.0)  # rad
-    max_rate: float = 1.6  # rad/s
-    integral_time: float = 0.3  # s; 0 disables the integrator
+    max_angle_error: float = math.radians(15.0)  # rad
+    max_rate: float = math.radians(60.0)  # rad/s
+    max_integral_error: float | None = math.radians(5.0)  # rad*s
+    max_wheel_acceleration: float = 10.0 * 2.0 * math.pi  # rad/s^2
     max_torque: float | None = None  # N*m
+    integral_zone: float | None = math.radians(5.0)  # rad
+    integral_torque_limit: float | None = 0.8  # N*m
 
-    def to_weights(self, tuning: ReactionWheelTuning) -> "LqrWeights":
-        max_torque = (
-            self.max_torque
-            if self.max_torque is not None
-            else wheel_effective_inertia(tuning) * tuning.max_wheel_acceleration
-        )
-        integral = (
-            1.0 / (self.max_angle_error * self.integral_time) ** 2
-            if self.integral_time > 0.0
-            else 0.0
-        )
-        return LqrWeights(
-            angle=1.0 / self.max_angle_error**2,
-            angular_rate=1.0 / self.max_rate**2,
-            torque=1.0 / max_torque**2,
-            integral=integral,
-        )
+    def torques(self, cube: SensorCube = SENSOR_CUBE) -> np.ndarray:
+        """Bryson's bound on each wheel motor torque u_i [N*m]."""
+        if self.max_torque is not None:
+            return np.full(3, self.max_torque)
+        j_c = np.asarray(cube.body_inertia)
+        j_eff = cube.wheel_inertia * (j_c - cube.wheel_inertia) / j_c
+        return j_eff * self.max_wheel_acceleration
 
-
-@dataclass(frozen=True)
-class LqrWeights:
-    """Raw LQR weights; build them with :meth:`LqrLimits.to_weights`."""
-
-    angle: float
-    angular_rate: float
-    torque: float
-    # Weight on the integrated angle error (LQI); 0 disables the integrator.
-    # It removes the steady error left by bearing friction the feedforward in
-    # wheel_friction_compensation() does not cancel (unknown or drifting b).
-    integral: float
-    integral_torque_limit: float = 0.8  # N*m, anti-windup clamp
-    # Only integrate while |angle error| is below this [rad], so large
-    # transients do not wind the integrator up (integral separation).
-    integral_zone: float = math.radians(5.0)
+    def weights(self, cube: SensorCube = SENSOR_CUBE) -> tuple[np.ndarray, np.ndarray]:
+        """(Q, R) for z = [q1 q2 q3 wx wy wz (xI1 xI2 xI3)] and u = tau."""
+        max_quaternion = 0.5 * self.max_angle_error
+        diagonal = [1.0 / max_quaternion**2] * 3 + [1.0 / self.max_rate**2] * 3
+        if self.max_integral_error is not None:
+            diagonal += [1.0 / self.max_integral_error**2] * 3
+        r = np.diag(1.0 / self.torques(cube) ** 2)
+        return np.diag(diagonal), r
 
 
 @dataclass(frozen=True)
@@ -121,6 +117,12 @@ class WheelTorques:
 
 
 class AttitudeController(Protocol):
+    # What the simulation should feed the control law: bearing-friction
+    # compensation on the motor command, and the rate error to a moving
+    # reference instead of the body rate.
+    compensates_wheel_friction: bool
+    follows_reference_rate: bool
+
     def compute_torque(
         self, sensor: SensorData, wheel_speeds: WheelSpeeds, time_step: float
     ) -> TorqueCommand: ...
@@ -185,6 +187,10 @@ class WheelRestController:
 
 class ReactionWheelController:
     _max_integral = 10.0
+    # The gains were tuned with bearing friction acting as damping, on the raw
+    # body rate: no friction compensation, no rate error to the reference.
+    compensates_wheel_friction = False
+    follows_reference_rate = False
 
     def __init__(self, tuning: ReactionWheelTuning) -> None:
         self._tuning = tuning
@@ -228,163 +234,214 @@ class ReactionWheelController:
         return max(-cls._max_integral, min(cls._max_integral, value))
 
 
-AxisInertia = tuple[float, float, float]
-AxisGains = tuple[float, float]
-
-
 class LqrController:
-    """Per-axis LQR on a double integrator J*theta_ddot = tau.
+    """The report's LQI (angular_reference_integral.mlx) on the sensor cube's
+    linearised gyrostat model.
 
-    ``axis_inertia`` is the inertia the wheels actually push against on each
-    body axis (roll, pitch, yaw). Passing ``gyroscopic_inertia`` (from
-    :func:`robot_inertia`) also supplies it, and adds the w x H gyroscopic
-    feedforward from :func:`gyroscopic_torque`. When neither is given,
-    ``tuning.robot_inertia`` is used for all three axes. ``weights`` default
-    to :class:`LqrLimits` ``().to_weights(tuning)``.
+    Plant state x_r = [q1 q2 q3 wx wy wz] (A_r, B_r of
+    :func:`jumper_sim.cube_model.linearize`), augmented with the integrated
+    tracking error x_I (x_I_dot = q_v - r, the script's eq. 25):
+    z = [x_r, x_I], A_aug = [[A_r, 0], [C, 0]], B_aug = [B_r; 0], C = [I 0].
+    u = -K_bar z with K_bar = R^-1 B_aug' P from the algebraic Riccati
+    equation (5.6)-(5.7). Input u = tau, the wheel motor torques, straight to
+    the motors (ODrive torque mode), clipped to the motor limit; the body
+    gets -tau.
 
-    With ``weights.integral > 0`` the state is augmented with the integrated
-    angle error (LQI), which removes steady attitude errors from constant
-    disturbance torques such as unmodelled bearing friction. The integrator is
-    clamped so its torque never exceeds ``weights.integral_torque_limit``.
+    Reference tracking: the script adds N r, N = N_u + K N_x from
+    [[A_r, B_r], [C, 0]] [N_x; N_u] = [0; I]. For this plant N_x = [I; 0] and
+    N_u = 0, so -K x_r + N r = -K [q_v - r; w]: the error to the reference.
+    The controller is given that error directly, as the vector part of the
+    error quaternion q_ref^-1 q (equal to q_v - r near level, and still
+    right at the hop reference's large tilts), and the rate error to a
+    turning reference (see :func:`reference_rate`). The integrator has
+    anti-windup the script does not (see :class:`LqrLimits`); :meth:`reset`
+    empties it (the simulator does at every lift-off and touchdown).
+
+    As in the report (4.21), the model is linearised with the wheels at
+    rest, Omega_hat = 0: one constant K, decoupled per axis, no Riccati solve
+    while flying. A_r would depend on the wheel speeds (the gyroscopic
+    coupling between the axes, 4.18); optionally, ``schedule_wheel_speeds``
+    re-linearises at the measured wheel speeds whenever they have moved
+    ``relinearize_step`` [rad/s] from the last point.
     """
+
+    compensates_wheel_friction = True
+    follows_reference_rate = True
 
     def __init__(
         self,
         tuning: ReactionWheelTuning,
-        weights: LqrWeights | None = None,
-        axis_inertia: AxisInertia | None = None,
-        gyroscopic_inertia: "RobotInertia | None" = None,
+        limits: LqrLimits | None = None,
+        cube: SensorCube = SENSOR_CUBE,
+        schedule_wheel_speeds: bool = False,
+        relinearize_step: float = 2.0,
     ) -> None:
-        if weights is None:
-            weights = LqrLimits().to_weights(tuning)
-        self._gyroscopic_inertia = gyroscopic_inertia
-        if axis_inertia is None and gyroscopic_inertia is not None:
-            axis_inertia = gyroscopic_inertia.plant_axis_inertia
-        if axis_inertia is None:
-            axis_inertia = (tuning.robot_inertia,) * 3
+        if limits is None:
+            limits = LqrLimits()
         if (
-            any(inertia <= 0.0 for inertia in axis_inertia)
-            or weights.angle <= 0.0
-            or weights.angular_rate <= 0.0
-            or weights.torque <= 0.0
-            or weights.integral < 0.0
-            or weights.integral_torque_limit < 0.0
+            limits.max_angle_error <= 0.0
+            or limits.max_rate <= 0.0
+            or (limits.max_integral_error is not None and limits.max_integral_error <= 0.0)
+            or (limits.integral_zone is not None and limits.integral_zone <= 0.0)
+            or (limits.integral_torque_limit is not None and limits.integral_torque_limit < 0.0)
         ):
-            raise ValueError("LQR inertia and weights must be positive")
-        self._weights = weights
-        self._axis_inertia = tuple(float(i) for i in axis_inertia)
-        axis_solutions = [
-            self._compute_axis_gains(inertia, weights)
-            for inertia in self._axis_inertia
-        ]
-        self._gains = tuple((k[1], k[2]) for k in axis_solutions)
-        self._integral_gains = tuple(k[0] for k in axis_solutions)
-        self._integral_limits = tuple(
-            weights.integral_torque_limit / k_i if k_i > 0.0 else 0.0
-            for k_i in self._integral_gains
-        )
+            raise ValueError("LQR limits must be positive")
+        self._cube = cube
+        self._integrates = limits.max_integral_error is not None
+        self._integral_zone = limits.integral_zone
+        self._integral_torque_limit = limits.integral_torque_limit
+        self._q, self._r = limits.weights(cube)
+        self._max_torque = wheel_effective_inertia(tuning) * tuning.max_wheel_acceleration
+        self.schedule_wheel_speeds = schedule_wheel_speeds
+        self._relinearize_step = relinearize_step
+        self._linearized_at = np.zeros(3)
+        self._gain = self.gain_at(self._linearized_at)
         self.reset()
 
     @property
-    def axis_inertia(self) -> AxisInertia:
-        return self._axis_inertia
+    def gain(self) -> np.ndarray:
+        """Current K_bar (3 x 9, or 3 x 6 without the integrator): u = -K_bar z."""
+        return self._gain
 
     @property
-    def gains(self) -> tuple[AxisGains, AxisGains, AxisGains]:
-        """(angle gain, rate gain) for roll, pitch and yaw."""
-        return self._gains
+    def state_gain(self) -> np.ndarray:
+        """K (3 x 6), on x_r = [q1 q2 q3 wx wy wz]."""
+        return self._gain[:, :6]
 
     @property
-    def integral_gains(self) -> tuple[float, float, float]:
-        """Integrated-angle gain per axis (all zero when integral is off)."""
-        return self._integral_gains
+    def integral_gain(self) -> np.ndarray:
+        """K_I (3 x 3), on x_I (zero without the integrator)."""
+        return self._gain[:, 6:] if self._integrates else np.zeros((3, 3))
+
+    @property
+    def integral(self) -> np.ndarray:
+        """x_I, the integrated error quaternion vector [s]."""
+        return self._integral.copy()
+
+    @property
+    def linearized_at(self) -> np.ndarray:
+        """Omega_hat [rad/s] the current gain was computed at."""
+        return self._linearized_at.copy()
+
+    def gain_at(self, wheel_speeds: np.ndarray) -> np.ndarray:
+        a, b = augment(*linearize(wheel_speeds, self._cube)) if self._integrates \
+            else linearize(wheel_speeds, self._cube)
+        p = solve_continuous_are(a, b, self._q, self._r)
+        return np.linalg.solve(self._r, b.T @ p)
 
     def compute_torque(
         self, sensor: SensorData, wheel_speeds: WheelSpeeds, time_step: float
     ) -> TorqueCommand:
-        feedforward = (
-            gyroscopic_torque(self._gyroscopic_inertia, sensor, wheel_speeds)
-            if self._gyroscopic_inertia is not None
-            else (0.0, 0.0, 0.0)
-        )
-        angles = (sensor.roll, sensor.pitch, sensor.yaw)
-        rates = (sensor.roll_rate, sensor.pitch_rate, sensor.yaw_rate)
-        torques = []
-        for axis in range(3):
-            k_i = self._integral_gains[axis]
-            if k_i > 0.0 and abs(angles[axis]) < self._weights.integral_zone:
-                limit = self._integral_limits[axis]
-                self._integral[axis] = max(
-                    -limit, min(limit, self._integral[axis] + angles[axis] * time_step)
-                )
-            k_angle, k_rate = self._gains[axis]
-            torques.append(
-                feedforward[axis]
-                - (k_i * self._integral[axis] + k_angle * angles[axis] + k_rate * rates[axis])
-            )
-        return TorqueCommand(*torques)
+        if self.schedule_wheel_speeds:
+            speeds = np.array([wheel_speeds.x, wheel_speeds.y, wheel_speeds.z])
+            if np.max(np.abs(speeds - self._linearized_at)) > self._relinearize_step:
+                self._linearized_at = speeds
+                self._gain = self.gain_at(speeds)
+        error = error_quaternion_vector((sensor.roll, sensor.pitch, sensor.yaw))
+        state = np.concatenate([error, (sensor.roll_rate, sensor.pitch_rate, sensor.yaw_rate)])
+        if self._integrates:
+            state = np.concatenate([state, self._integral])
+            self._integrate(error, (sensor.roll, sensor.pitch, sensor.yaw), time_step)
+        motor = np.clip(-self._gain @ state, -self._max_torque, self._max_torque)
+        return TorqueCommand(*(-float(v) for v in motor))
 
     def reset(self) -> None:
-        self._integral = [0.0, 0.0, 0.0]
+        self._integral = np.zeros(3)
 
-    @staticmethod
-    def _compute_axis_gains(
-        inertia: float, weights: LqrWeights
-    ) -> tuple[float, float, float]:
-        """Return (integral gain, angle gain, rate gain) for one axis."""
-        if weights.integral == 0.0:
-            # State [angle, rate]: double integrator.
-            a = np.array([[0.0, 1.0], [0.0, 0.0]])
-            b = np.array([[0.0], [1.0 / inertia]])
-            q = np.diag([weights.angle, weights.angular_rate])
-        else:
-            # State [integrated angle, angle, rate].
-            a = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])
-            b = np.array([[0.0], [0.0], [1.0 / inertia]])
-            q = np.diag([weights.integral, weights.angle, weights.angular_rate])
-        p = solve_continuous_are(a, b, q, np.array([[weights.torque]]))
-        k = (b.T @ p / weights.torque).ravel()
-        if weights.integral == 0.0:
-            return 0.0, float(k[0]), float(k[1])
-        return float(k[0]), float(k[1]), float(k[2])
+    def _integrate(
+        self, error: np.ndarray, rotation: tuple[float, float, float], time_step: float
+    ) -> None:
+        step = error * time_step
+        if self._integral_zone is not None:
+            step = np.where(np.abs(rotation) < self._integral_zone, step, 0.0)
+        integral = self._integral + step
+        if self._integral_torque_limit is not None:
+            # Per axis: the integral term's torque |K_I,ii x_I,i| <= limit.
+            limit = self._integral_torque_limit / np.abs(np.diag(self._gain[:, 6:]))
+            integral = np.clip(integral, -limit, limit)
+        self._integral = integral
+
+
+def augment(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """A_aug, B_aug (the script's eq. 25): x_r plus the integral of C x_r = q_v."""
+    c = np.hstack([np.eye(3), np.zeros((3, 3))])
+    a_aug = np.block([[a, np.zeros((6, 3))], [c, np.zeros((3, 3))]])
+    b_aug = np.vstack([b, np.zeros((3, 3))])
+    return a_aug, b_aug
+
+
+def tracking_feedforward(
+    a: np.ndarray, b: np.ndarray, state_gain: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(N_x, N_u, N) of the script's eqs. 21-22c, for u = -K x_r + N r.
+
+    The steady state for a reference r of the attitude output C x_r:
+    [[A, B], [C, 0]] [N_x; N_u] = [0; I], N = N_u + K N_x.
+    """
+    c = np.hstack([np.eye(3), np.zeros((3, 3))])
+    system = np.block([[a, b], [c, np.zeros((3, 3))]])
+    solution = np.linalg.solve(system, np.vstack([np.zeros((6, 3)), np.eye(3)]))
+    n_x, n_u = solution[:6], solution[6:]
+    return n_x, n_u, n_u + state_gain @ n_x
+
+
+def error_quaternion_vector(rotation: tuple[float, float, float]) -> np.ndarray:
+    """[q1 q2 q3] of the error quaternion for a body-frame rotation vector.
+
+    The inverse of :func:`quaternion_error` (which returns the shorter
+    rotation, so q4 >= 0): axis * sin(angle / 2).
+    """
+    vector = np.asarray(rotation, dtype=float)
+    angle = float(np.linalg.norm(vector))
+    if angle < 1e-12:
+        return 0.5 * vector
+    return vector * (math.sin(0.5 * angle) / angle)
 
 
 def solve_continuous_are(
     a: np.ndarray, b: np.ndarray, q: np.ndarray, r: np.ndarray
 ) -> np.ndarray:
-    """Solve A'P + PA - PBR^-1B'P + Q = 0 via the Hamiltonian's stable subspace.
+    """Solve A'P + PA - PBR^-1B'P + Q = 0 (5.7) with the matrix sign function.
 
-    Small, dependency-free equivalent of scipy.linalg.solve_continuous_are for
-    the low-order systems used here.
+    Small, dependency-free equivalent of scipy.linalg.solve_continuous_are.
+    The sign function of the Hamiltonian (Newton iteration with determinant
+    scaling) gives its stable invariant subspace without eigenvectors, which
+    are ill-conditioned here: the cube's axes are nearly identical, so the
+    eigenvalues nearly repeat.
     """
     n = a.shape[0]
-    r_inv = np.linalg.inv(r)
-    hamiltonian = np.block([[a, -b @ r_inv @ b.T], [-q, -a.T]])
-    eigenvalues, eigenvectors = np.linalg.eig(hamiltonian)
-    stable = eigenvectors[:, eigenvalues.real < 0.0]
-    if stable.shape[1] != n:
+    hamiltonian = np.block([[a, -b @ np.linalg.solve(r, b.T)], [-q, -a.T]])
+    sign = hamiltonian
+    for _ in range(100):
+        inverse = np.linalg.inv(sign)
+        scale = math.exp(-np.linalg.slogdet(sign)[1] / (2 * n))
+        updated = 0.5 * (scale * sign + inverse / scale)
+        converged = np.linalg.norm(updated - sign, 1) <= 1e-13 * np.linalg.norm(updated, 1)
+        sign = updated
+        if converged:
+            break
+    else:
         raise ValueError("Riccati equation has no stabilising solution")
-    p = np.real(stable[n:, :] @ np.linalg.inv(stable[:n, :]))
+    identity = np.eye(n)
+    # P spans the stable subspace: (sign + I) [I; P] = 0.
+    lhs = np.vstack([sign[:n, n:], sign[n:, n:] + identity])
+    rhs = -np.vstack([sign[:n, :n] + identity, sign[n:, :n]])
+    p = np.linalg.lstsq(lhs, rhs, rcond=None)[0]
     return 0.5 * (p + p.T)
 
 
 @dataclass(frozen=True)
 class RobotInertia:
-    """Whole-robot inertia about its CoM, in the root body frame.
+    """Whole-robot mass properties about its CoM, in the root body frame.
 
     ``rigid_body`` treats every body -- including the wheels -- as locked
-    together; ``wheel_spin`` is each wheel's inertia about its own spin axis.
+    together (the report's J_c); ``wheel_spin`` is each wheel's inertia about
+    its own spin axis (J_w,i).
     """
 
     rigid_body: tuple[tuple[float, float, float], ...]
     wheel_spin: tuple[float, float, float]
-
-    @property
-    def plant_axis_inertia(self) -> AxisInertia:
-        """Inertia each wheel's motor reacts against (own wheel spin excluded)."""
-        return tuple(
-            self.rigid_body[axis][axis] - self.wheel_spin[axis] for axis in range(3)
-        )
+    mass: float
 
 
 def robot_inertia(
@@ -392,7 +449,11 @@ def robot_inertia(
     root_joint_id: int,
     wheel_joint_ids: tuple[int, int, int],
 ) -> RobotInertia:
-    """Evaluate :class:`RobotInertia` from the model at its reference pose."""
+    """Evaluate :class:`RobotInertia` from the model at its reference pose.
+
+    That is the flight pose: build/fit_robot_model.py puts the wound jump
+    foot at q = 0, and the legs rest at 0.
+    """
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
 
@@ -421,26 +482,8 @@ def robot_inertia(
     return RobotInertia(
         rigid_body=tuple(tuple(float(v) for v in row) for row in inertia_body),
         wheel_spin=tuple(wheel_spin),
+        mass=float(sum(model.body_mass[b] for b in bodies)),
     )
-
-
-def gyroscopic_torque(
-    inertia: RobotInertia, sensor: SensorData, wheel_speeds: WheelSpeeds
-) -> tuple[float, float, float]:
-    """Body torque w x H that cancels gyroscopic coupling in flight.
-
-    H = J_rigid*w + J_spin*w_wheel is the robot's total angular momentum in
-    the body frame (w_wheel relative to the body). In flight dH/dt = 0 in
-    inertial space, so the body sees -w x H; adding +w x H to the commanded
-    body torque leaves each axis behaving like the decoupled double integrator
-    the LQR was designed for.
-    """
-    rate = np.array([sensor.roll_rate, sensor.pitch_rate, sensor.yaw_rate])
-    momentum = np.array(inertia.rigid_body) @ rate + np.array(inertia.wheel_spin) * np.array(
-        [wheel_speeds.x, wheel_speeds.y, wheel_speeds.z]
-    )
-    torque = np.cross(rate, momentum)
-    return float(torque[0]), float(torque[1]), float(torque[2])
 
 
 def _is_descendant(model: mujoco.MjModel, body: int, ancestor: int) -> bool:
@@ -465,9 +508,13 @@ def wheel_friction_compensation(
 
 
 def wheel_effective_inertia(tuning: ReactionWheelTuning) -> float:
-    return tuning.wheel_inertia * tuning.robot_inertia / (
-        tuning.wheel_inertia + tuning.robot_inertia
-    )
+    """Torque per wheel acceleration relative to the body [kg*m^2].
+
+    ``robot_inertia`` is J_c (wheels locked): the body turns back by J_w/J_c
+    of the wheel's acceleration, so the motor needs J_w (J_c - J_w) / J_c.
+    """
+    wheel, body = tuning.wheel_inertia, tuning.robot_inertia
+    return wheel * (body - wheel) / body
 
 
 def read_simulated_imu(
@@ -542,15 +589,53 @@ def quaternion_error(
     return (scale * ex, scale * ey, scale * ez)
 
 
+def reference_rate(
+    previous: tuple[float, float, float, float],
+    reference: tuple[float, float, float, float],
+    quaternion: tuple[float, float, float, float],
+    time_step: float,
+    max_rate: float,
+) -> tuple[float, float, float]:
+    """Angular velocity of a moving reference attitude, in the body frame [rad/s].
+
+    From two successive reference quaternions (MuJoCo convention), rotated
+    from the reference frame into the body's (``quaternion``) and capped at
+    ``max_rate`` so a step in the reference does not read as a huge rate.
+    """
+    if reference == previous:
+        return (0.0, 0.0, 0.0)
+    rate = [v / time_step for v in quaternion_error(reference, previous)]
+    speed = math.sqrt(rate[0] ** 2 + rate[1] ** 2 + rate[2] ** 2)
+    if speed > max_rate:
+        rate = [v * max_rate / speed for v in rate]
+    # Into the body frame: rotate by conj(q) * reference.
+    w, x, y, z = quaternion
+    rw, rx, ry, rz = reference
+    relative = np.array([
+        w * rw + x * rx + y * ry + z * rz,
+        w * rx - x * rw - y * rz + z * ry,
+        w * ry + x * rz - y * rw - z * rx,
+        w * rz - x * ry + y * rx - z * rw,
+    ])
+    body = np.zeros(3)
+    mujoco.mju_rotVecQuat(body, np.array(rate), relative)
+    return (float(body[0]), float(body[1]), float(body[2]))
+
+
 def limit_wheel_command(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     joint_id: int,
     command: float,
     tuning: ReactionWheelTuning,
+    time_step: float | None = None,
 ) -> float:
+    """Clip a wheel torque to the motor limit, and to what keeps the wheel
+    below its speed limit while the torque is held for ``time_step`` (the
+    control period; default the physics step)."""
     wheel_velocity = float(data.qvel[model.jnt_dofadr[joint_id]])
-    time_step = float(model.opt.timestep)
+    if time_step is None:
+        time_step = float(model.opt.timestep)
     effective_inertia = wheel_effective_inertia(tuning)
     max_motor_torque = effective_inertia * tuning.max_wheel_acceleration
     limited_command = max(-max_motor_torque, min(max_motor_torque, command))

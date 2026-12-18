@@ -10,7 +10,7 @@ hop.) Scored at touchdown:
 
 * misalignment -- angle between the body z axis and the true area-averaged
   ground plane (disc of ``roi_radius``) below the robot at touchdown;
-* estimate error -- angle between the filter's plane normal and that truth.
+* estimate error -- angle between the landing plane's normal and that truth.
 
 Each hop is run with the landing reference on and off (off = land level).
 
@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -30,7 +31,7 @@ import numpy as np
 
 from jumper_sim.ray_casting import HeightfieldRayCaster
 from jumper_sim.landing_reference import LandingReferenceConfig
-from jumper_sim.lidar import LIDARS
+from jumper_sim.lidar import LIVOX_MID360
 from jumper_sim.flight_phase import FlightPhase
 from jumper_sim.simulation import MOON_GRAVITY, JumperSimulation
 
@@ -42,8 +43,7 @@ MAX_TIME = 12.0
 HOP_DISTANCE = 5.0  # m, take-off to landing spot (horizontal)
 START_CLEARANCE = 0.6  # m, base above the ground at the start
 TOUCHDOWN_CLEARANCE = 0.3  # m, base above the ground when the legs touch
-LIDAR = None  # --lidar (None: the simulation's default)
-SPIN = False  # --spin
+LIDAR = None  # --lidar-fraction (None: the simulation's default)
 
 
 def true_plane_normal(caster: HeightfieldRayCaster, x: float, y: float,
@@ -77,7 +77,7 @@ def hop(x: float, y: float, height: float, euler_deg, use_reference: bool,
     """Throw the robot onto (x, y) along ``heading`` with apex ``height`` above it."""
     model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
     data = mujoco.MjData(model)
-    sim = JumperSimulation(model, data, "lqr", landing_reference=use_reference, lidar=LIDAR, spin=SPIN)
+    sim = JumperSimulation(model, data, "lqr", landing_reference=use_reference, lidar=LIDAR)
     sim.model.opt.gravity[2] = -MOON_GRAVITY
     qa = model.jnt_qposadr[sim.ids.root_joint]
     ground = float(caster.height(np.array([x]), np.array([y]))[0])
@@ -98,6 +98,8 @@ def hop(x: float, y: float, height: float, euler_deg, use_reference: bool,
     sim.flight_phase.estimator.vertical_velocity = up
     if sim.landing_reference is not None:
         sim.landing_reference.reset(float(data.time))
+    # ... and its arc latched at the cutoff.
+    sim.trajectory.latch(float(data.time), data.qpos[qa:qa + 3], data.qvel[dof:dof + 3], gravity)
     while data.time < MAX_TIME and not sim.robot_touches_terrain():
         sim.step()
     body_z = data.xmat[model.jnt_bodyid[sim.ids.root_joint]].reshape(3, 3)[:, 2]
@@ -109,25 +111,23 @@ def hop(x: float, y: float, height: float, euler_deg, use_reference: bool,
         "misalignment_deg": math.degrees(math.acos(min(1.0, float(body_z @ truth)))),
     }
     if sim.landing_reference is not None:
-        filt = sim.landing_reference.filter
+        plane = sim.landing_reference.plane
         result["estimate_error_deg"] = math.degrees(
-            math.acos(min(1.0, float(filt.normal @ truth))))
-        result["frames_accepted"] = filt.accepted
-        result["frames_rejected"] = filt.rejected
-        result["reference_sigma_deg"] = math.degrees(filt.sigma)
+            math.acos(min(1.0, float(plane.normal @ truth))))
+        result["frames_accepted"] = plane.accepted
+        result["frames_ignored"] = plane.ignored
     return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--label", required=True)
-    parser.add_argument("--lidar", choices=sorted(LIDARS), default=None,
-                        help="lidar (default: the simulation's, the Mid-360S)")
-    parser.add_argument("--spin", action="store_true", help="slow heading spin in flight")
+    parser.add_argument("--lidar-fraction", type=float, default=None, metavar="F",
+                        help="fraction of the lidar's point rate (default: the simulation's)")
     args = parser.parse_args()
-    global LIDAR, SPIN
-    SPIN = args.spin
-    LIDAR = None if args.lidar is None else LIDARS[args.lidar]
+    global LIDAR
+    if args.lidar_fraction is not None:
+        LIDAR = replace(LIVOX_MID360, point_fraction=args.lidar_fraction)
     config = LandingReferenceConfig()
     probe = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
     caster = HeightfieldRayCaster(probe)

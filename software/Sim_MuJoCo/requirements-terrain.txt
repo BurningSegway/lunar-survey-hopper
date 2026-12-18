@@ -1,4 +1,4 @@
-usd-core
 trimesh
 scipy
-pillow
+laspy[lazrs]  # lava tube point cloud (build/convert_cave.py)
+scikit-image  # marching cubes for the cave surface
